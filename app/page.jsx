@@ -1,5 +1,6 @@
 "use client";
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef, Fragment } from "react";
+import { supabase } from "./supabaseClient";
 import { ARTICLES, ARTICLE_CATEGORIES } from "./articles";
 import ThinkingWhale from "./ThinkingWhale";
 import AdvisorReply from "./AdvisorReply";
@@ -137,6 +138,16 @@ async function apiCall(endpoint, body) {
   const res = await fetch(`/api/${endpoint}`, { method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body) });
   const data = await res.json();
   if (!res.ok) throw new Error(data.error || "خطأ في الخادم");
+  return data;
+}
+
+// نداء مصادَق: يرسل جلسة المستخدم ليتحقق الخادم من حدّه (الاقتراحات)
+async function apiCallAuth(endpoint, body) {
+  let token = "";
+  try { const { data } = await supabase.auth.getSession(); token = (data && data.session && data.session.access_token) || ""; } catch(e) {}
+  const res = await fetch(`/api/${endpoint}`, { method:"POST", headers:{"Content-Type":"application/json", ...(token?{Authorization:`Bearer ${token}`}:{})}, body:JSON.stringify(body) });
+  let data = {}; try { data = await res.json(); } catch(e) {}
+  if (!res.ok) { const err = new Error(data.error || "خطأ في الخادم"); err.code = data.code; err.data = data; throw err; }
   return data;
 }
 
@@ -448,7 +459,7 @@ function UpgradeSheet({open, onClose, user, onActivated}) {
   const FEATURES = [
     "حتى 10 تحليلات لكل فترة اشتراك",
     "كل المقالات مفتوحة",
-    "قسم اقتراحات المشاريع",
+    "7 طلبات اقتراحات بفرص موثقة بمصادر، وتحليل أي فكرة",
     "تحليل عميق بالذكاء الاصطناعي"
   ];
   const MORE_FEATURES = [
@@ -992,7 +1003,7 @@ function HomeScreen({onAnalyze, onViewLast, onViewSaved, onGoSectors, onGoLearni
                     <span style={{fontSize:16,fontWeight:800,color:"#fff"}}>محتار وش تستثمر؟</span>
                     <Crown size={14} color="#FFD60A"/>
                   </div>
-                  <p style={{fontSize:12.5,color:"rgba(255,255,255,0.85)",lineHeight:1.6}}>أدخل ميزانيتك واحصل على مشاريع واقعية تناسبك مدروسة حسب السوق السعودي</p>
+                  <p style={{fontSize:12.5,color:"rgba(255,255,255,0.85)",lineHeight:1.6}}>أدخل رأس مالك (من 10,000 ريال) ويبحث هامور في مصادر حية عن مشاريع قائمة فعلاً في السعودية، ويبني لكل مشروع ميزانية ودراسة مالية بمصادر قابلة للفتح.</p>
                 </div>
                 <ChevronRight size={20} color="rgba(255,255,255,0.7)" style={{flexShrink:0}}/>
               </div>
@@ -4449,6 +4460,360 @@ function SuggestionCard({s, isFav, onToggleFav, an}) {
   );
 }
 
+// ═══════════ محرك الفرص: البطاقة وصفحة التفاصيل (النتائج الجديدة) ═══════════
+const OPP_STYLE = {
+  production:  { Icon:Building2,   g:["#FF9500","#E07000"] },
+  service:     { Icon:Briefcase,   g:["#007AFF","#0055D4"] },
+  commerce:    { Icon:ShoppingBag, g:["#34C759","#1F9D44"] },
+  equipment:   { Icon:Zap,         g:["#AF52DE","#7830B0"] },
+  digital:     { Icon:Smartphone,  g:["#5AC8FA","#2D8FD6"] },
+  rental:      { Icon:Car,         g:["#FF6B6B","#D93025"] },
+  franchise:   { Icon:Award,       g:["#FFB800","#E09500"] },
+  acquisition: { Icon:Users,       g:["#5856D6","#3A38B0"] },
+  b2b:         { Icon:Layers,      g:["#0A84FF","#0A5FD0"] },
+  agri:        { Icon:Activity,    g:["#30B050","#1F8A3C"] },
+  recycling:   { Icon:TrendingUp,  g:["#2DB5A3","#1D8F80"] },
+  hospitality: { Icon:Building2,   g:["#E8845C","#C25F38"] },
+  food:        { Icon:Utensils,    g:["#FF9500","#D96F00"] },
+  maintenance: { Icon:Settings,    g:["#8E8E93","#636366"] },
+  logistics:   { Icon:Car,         g:["#00A5CF","#0079A0"] },
+  home:        { Icon:Home,        g:["#FF5E8A","#D63A66"] }
+};
+const oppStyle = (t) => OPP_STYLE[t] || OPP_STYLE.service;
+const oppRange = (a, b) => (a === b ? fmt(a) : `${fmt(a)} إلى ${fmt(b)}`);
+function oppProfitText(p) {
+  if (p.high <= 0) return "لا يحقق ربحاً في كل السيناريوهات";
+  if (p.low < 0) return `من خسارة ${fmt(-p.low)} إلى ربح ${fmt(p.high)}`;
+  return oppRange(p.low, p.high);
+}
+const BASIS_STYLE = () => ({ verified:{c:$.green,t:"تم التحقق"}, sourced:{c:$.blue,t:"تقدير مبني على مصدر"}, needs_quote:{c:$.orange,t:"يحتاج عرض سعر"} });
+
+function BasisChip({basis}) {
+  const b = BASIS_STYLE()[basis] || BASIS_STYLE().needs_quote;
+  return <span style={{display:"inline-block",background:`${b.c}16`,color:b.c,borderRadius:99,padding:"2px 8px",fontSize:10.5,fontWeight:700,whiteSpace:"nowrap"}}>{b.t}</span>;
+}
+function OppScore({score, size=46}) {
+  const c = score >= 75 ? $.green : score >= 60 ? $.blue : $.orange;
+  return (
+    <div style={{width:size,height:size,borderRadius:"50%",background:$.surface,border:`3px solid ${c}`,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",flexShrink:0,boxShadow:"0 2px 8px rgba(0,0,0,0.18)"}}>
+      <div style={{fontSize:size*0.36,fontWeight:800,color:$.L1,lineHeight:1}}>{score}</div>
+      <div style={{fontSize:size*0.17,color:$.L3,lineHeight:1.2}}>من 100</div>
+    </div>
+  );
+}
+function OppSrcLinks({sources}) {
+  if (!Array.isArray(sources) || !sources.length) return null;
+  return (
+    <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:4}}>
+      {sources.slice(0,3).map((s,i)=>(
+        <a key={i} href={s.url} target="_blank" rel="noopener noreferrer" style={{fontSize:10.5,color:$.blue,textDecoration:"none",background:`${$.blue}10`,borderRadius:8,padding:"2px 8px",maxWidth:180,overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{hostOf(s.url)}</a>
+      ))}
+    </div>
+  );
+}
+function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./,""); } catch(e) { return "المصدر"; } }
+
+function OppCard({o, isFav, onToggleFav, onOpen, an}) {
+  const st = oppStyle(o.model_type);
+  const fitColor = o.usage_pct >= 90 ? $.green : o.usage_pct >= 75 ? $.blue : $.orange;
+  const riskColor = sugRiskColor(o.risk_level);
+  return (
+    <Card style={{padding:0}}>
+      <div style={{background:`linear-gradient(135deg,${st.g[0]},${st.g[1]})`,padding:`${sp[4]}px ${sp[5]}px`,display:"flex",alignItems:"center",justifyContent:"space-between",gap:sp[3],position:"relative"}}>
+        <div style={{display:"flex",alignItems:"center",gap:sp[3],minWidth:0}}>
+          <div style={{width:48,height:48,borderRadius:14,background:"rgba(255,255,255,0.22)",display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}><st.Icon size={26} color="#fff" strokeWidth={1.8}/></div>
+          <div style={{minWidth:0}}>
+            <div style={{fontSize:11.5,fontWeight:700,color:"rgba(255,255,255,0.85)",marginBottom:2}}>{o.model_type_label}</div>
+            <div style={{fontSize:11.5,color:"rgba(255,255,255,0.8)",display:"flex",alignItems:"center",gap:4}}><MapPin size={11} color="rgba(255,255,255,0.85)"/>{(o.cities||[]).join("، ")}</div>
+          </div>
+        </div>
+        <OppScore score={o.score}/>
+      </div>
+      <div style={{padding:sp[5]}}>
+        <div style={{display:"flex",alignItems:"flex-start",justifyContent:"space-between",gap:sp[3],marginBottom:sp[2]}}>
+          <div style={{fontSize:16.5,fontWeight:800,color:$.L1,lineHeight:1.45,flex:1}}>{o.name}</div>
+          <button onClick={onToggleFav} aria-label={isFav?"إزالة من المفضلة":"إضافة للمفضلة"} style={{flexShrink:0,width:38,height:38,borderRadius:12,border:"none",cursor:"pointer",background:isFav?`${$.orange}18`:$.F5,display:"flex",alignItems:"center",justifyContent:"center"}}>
+            <Star size={18} color={isFav?$.orange:$.L4} fill={isFav?$.orange:"none"} strokeWidth={2}/>
+          </button>
+        </div>
+        <p style={{fontSize:13,color:$.L2,lineHeight:1.75,marginBottom:sp[3]}}>{o.summary}</p>
+        <div style={{display:"flex",gap:sp[2],flexWrap:"wrap",marginBottom:sp[3]}}>
+          <Chip text={o.sector||o.model_type_label} color={$.L3} bg={$.F4}/>
+          <Chip text={`${o.fit_label} · ${o.usage_pct}%`} color={fitColor} bg={`${fitColor}15`}/>
+          <Chip text={`مخاطرة ${o.risk_level}`} color={riskColor} bg={`${riskColor}15`}/>
+          <Chip text={`${o.staff} ${o.staff===1?"موظف":"موظفين"}`} color={$.L3} bg={$.F4}/>
+        </div>
+        <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:sp[2],marginBottom:sp[3]}}>
+          <div style={{background:$.F5,borderRadius:12,padding:`${sp[3]}px`}}>
+            <div style={{fontSize:10.5,color:$.L4,marginBottom:2}}>رأس المال المطلوب</div>
+            <div style={{fontSize:14,fontWeight:800,color:$.L1}}>{fmt(o.capital_used)} ﷼</div>
+            <div style={{fontSize:10.5,color:$.L3,marginTop:2}}>المتبقي {fmt(o.remaining)} ﷼</div>
+          </div>
+          <div style={{background:$.F5,borderRadius:12,padding:`${sp[3]}px`}}>
+            <div style={{fontSize:10.5,color:$.L4,marginBottom:2}}>الإيراد الشهري (متحفظ إلى متفائل)</div>
+            <div style={{fontSize:13,fontWeight:800,color:$.L1}}>{oppRange(o.revenue.low,o.revenue.high)} ﷼</div>
+          </div>
+          <div style={{background:$.F5,borderRadius:12,padding:`${sp[3]}px`,gridColumn:"1 / -1"}}>
+            <div style={{fontSize:10.5,color:$.L4,marginBottom:2}}>صافي الربح التشغيلي الشهري (تقدير، قبل راتب المالك)</div>
+            <div style={{fontSize:13.5,fontWeight:800,color:o.profit.high>0?$.green:$.red}}>{oppProfitText(o.profit)} {o.profit.high>0?"﷼":""}</div>
+            <div style={{fontSize:10.5,color:$.L3,marginTop:2}}>الأساسي: {o.profit.base>=0?fmt(o.profit.base):`خسارة ${fmt(-o.profit.base)}`} ﷼ · الاسترداد نحو {o.payback_months||"أكثر من 36"} شهراً</div>
+          </div>
+        </div>
+        {o.target_fit && (
+          <div style={{fontSize:12.5,fontWeight:700,marginBottom:sp[3],color:o.target_fit==="meets"?$.green:o.target_fit==="below"?$.L3:$.orange}}>
+            {o.target_fit==="meets" && "يحقق هدفك الشهري حتى في السيناريو المتحفظ"}
+            {o.target_fit==="possible_base" && "يحقق هدفك الشهري في السيناريو الأساسي"}
+            {o.target_fit==="possible" && "قد يحقق هدفك الشهري في السيناريو المتفائل فقط"}
+            {o.target_fit==="below" && "أقل من هدفك الشهري في كل السيناريوهات"}
+          </div>
+        )}
+        <div style={{marginBottom:sp[3]}}>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:11,color:$.L3,marginBottom:4}}><span>الميزانية المدعومة بمصادر</span><span style={{fontWeight:700,color:$.L2}}>{o.verified_share}%</span></div>
+          <div style={{background:$.F3,borderRadius:99,height:6,overflow:"hidden"}}><div style={{width:`${o.verified_share}%`,height:"100%",background:o.verified_share>=60?$.green:o.verified_share>=40?$.blue:$.orange,borderRadius:99}}/></div>
+        </div>
+        {o.why && <div style={{marginBottom:sp[2],display:"flex",gap:6}}><CheckCircle size={14} color={$.green} style={{flexShrink:0,marginTop:3}}/><span style={{fontSize:13,color:$.L2,lineHeight:1.7}}>{o.why}</span></div>}
+        {o.challenge && <div style={{marginBottom:sp[2],display:"flex",gap:6}}><AlertTriangle size={14} color={$.orange} style={{flexShrink:0,marginTop:3}}/><span style={{fontSize:13,color:$.L2,lineHeight:1.7}}>{o.challenge}</span></div>}
+        {(o.warnings||[]).map((w,i)=><div key={i} style={{fontSize:12,color:$.orange,background:`${$.orange}0E`,borderRadius:10,padding:`${sp[2]}px ${sp[3]}px`,marginTop:sp[2],lineHeight:1.6}}>⚠ {w}</div>)}
+
+        <button onClick={onOpen} style={{width:"100%",marginTop:sp[4],background:"linear-gradient(145deg,#AF52DE,#7830B0)",color:"#fff",border:"none",borderRadius:12,padding:`${sp[3]}px`,fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}}>
+          <FileText size={15}/>الدراسة التفصيلية والمصادر
+        </button>
+
+        {an && (
+          <div style={{marginTop:sp[3],paddingTop:sp[3],borderTop:`0.5px solid ${$.sepL}`}}>
+            {an.locked ? (
+              <button onClick={an.onUpgrade} style={{width:"100%",background:`${$.orange}14`,color:$.orange,border:"none",borderRadius:12,padding:`${sp[3]}px`,fontSize:13.5,fontWeight:700,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}}>
+                <Crown size={15}/>تحليل الفكرة للمشتركين فقط
+              </button>
+            ) : an.analyzing ? (
+              <div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:sp[2],padding:sp[3],background:`${$.blue}10`,borderRadius:12,color:$.blue,fontSize:13,fontWeight:700}}><Spinner sz={16} clr={$.blue}/><span>جاري التحليل… قد يأخذ نصف دقيقة</span></div>
+            ) : an.analyzed ? (
+              <div style={{display:"flex",alignItems:"center",justifyContent:"space-between",gap:sp[3],padding:`${sp[3]}px ${sp[4]}px`,background:`${$.green}10`,borderRadius:12}}>
+                <div style={{display:"flex",alignItems:"center",gap:6,color:$.green,fontSize:13,fontWeight:700}}><CheckCircle size={16} color={$.green}/><span>تم تحليل هذه الفكرة</span></div>
+                <button onClick={an.onView} style={{background:"none",border:"none",cursor:"pointer",fontSize:13,fontWeight:700,color:$.blue,fontFamily:"inherit",padding:0}}>عرض التحليل</button>
+              </div>
+            ) : an.confirming ? (
+              <div style={{background:$.F5,borderRadius:14,padding:sp[4]}}>
+                <p style={{fontSize:13,color:$.L2,lineHeight:1.7,marginBottom:sp[3]}}>سيحلّل <HamoorWord /> هذه الفكرة بالتفصيل ويحفظها في «تحليلاتي» و«المستشار». الميزانية: {an.budgetText} ريال. سيُستخدم تحليل واحد (تبقّى {an.remaining} من {an.limit}).</p>
+                <FormField label="مدينة المشروع" icon={<MapPin size={14} color={$.L4}/>}>
+                  <div style={{position:"relative"}}>
+                    <select value={an.city} onChange={e=>an.onCity(e.target.value)} style={{...iStyle(),paddingLeft:sp[8],cursor:"pointer"}}>{CITIES.map(c=><option key={c} value={c}>{c}</option>)}</select>
+                    <ChevronDown size={13} color={$.L4} style={{position:"absolute",left:14,top:"50%",transform:"translateY(-50%)",pointerEvents:"none"}}/>
+                  </div>
+                </FormField>
+                <div style={{display:"flex",gap:sp[2],marginTop:sp[2]}}>
+                  <button onClick={an.onGo} style={{flex:1,background:"linear-gradient(145deg,#007AFF,#0055D4)",color:"#fff",border:"none",borderRadius:12,padding:sp[3],fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}}><Sparkles size={15}/>ابدأ التحليل</button>
+                  <button onClick={an.onCancel} style={{background:$.F3,color:$.L2,border:"none",borderRadius:12,padding:`${sp[3]}px ${sp[5]}px`,fontSize:14,fontWeight:600,cursor:"pointer",fontFamily:"inherit"}}>إلغاء</button>
+                </div>
+              </div>
+            ) : an.reached ? (
+              <div style={{display:"flex",alignItems:"center",justifyContent:"center",gap:sp[2],padding:sp[3],background:`${$.orange}10`,borderRadius:12,fontSize:12.5,fontWeight:600,color:$.L2,lineHeight:1.6,textAlign:"center"}}><Crown size={14} color={$.orange} style={{flexShrink:0}}/><span>استخدمت كل تحليلاتك ({an.limit} من {an.limit}) — تتجدد مع اشتراكك القادم</span></div>
+            ) : (
+              <button onClick={an.onAsk} disabled={an.busyElsewhere} style={{width:"100%",background:an.busyElsewhere?$.F3:`${$.blue}12`,color:an.busyElsewhere?$.L4:$.blue,border:"none",borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`,fontSize:14,fontWeight:700,cursor:an.busyElsewhere?"not-allowed":"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}}>
+                <Sparkles size={15}/><span>حلّل هذه الفكرة</span><span style={{fontSize:11,fontWeight:600,opacity:0.75}}>· تبقّى {an.remaining} من {an.limit}</span>
+              </button>
+            )}
+            {an.err && <div style={{marginTop:sp[3],background:`${$.red}09`,border:`1px solid ${$.red}25`,borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`,fontSize:13,color:$.red,lineHeight:1.6}}>{an.err}</div>}
+          </div>
+        )}
+      </div>
+    </Card>
+  );
+}
+
+function OppSec({n, title, children}) {
+  return (
+    <div style={{marginBottom:sp[5]}}>
+      <div style={{display:"flex",alignItems:"center",gap:sp[2],marginBottom:sp[3]}}>
+        <div style={{width:24,height:24,borderRadius:8,background:$.purple,color:"#fff",fontSize:12,fontWeight:800,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0}}>{n}</div>
+        <div style={{fontSize:15.5,fontWeight:800,color:$.L1}}>{title}</div>
+      </div>
+      <div style={{fontSize:13.5,color:$.L2,lineHeight:1.85}}>{children}</div>
+    </div>
+  );
+}
+function OppList({items, color}) {
+  return <div>{(items||[]).map((t,i)=><div key={i} style={{display:"flex",gap:8,marginBottom:6}}><span style={{width:6,height:6,borderRadius:99,background:color||$.L4,flexShrink:0,marginTop:10}}/><span>{t}</span></div>)}</div>;
+}
+function OppEmpty({children}) { return <div style={{background:$.F5,borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`,fontSize:12.5,color:$.L3,lineHeight:1.7}}>{children}</div>; }
+
+function OppBudgetRow({it}) {
+  return (
+    <div style={{padding:`${sp[3]}px 0`,borderBottom:`0.5px solid ${$.sepL}`}}>
+      <div style={{display:"flex",justifyContent:"space-between",gap:sp[3],alignItems:"flex-start"}}>
+        <div style={{flex:1,minWidth:0}}>
+          <div style={{fontSize:13.5,fontWeight:700,color:$.L1,lineHeight:1.5}}>{it.name}</div>
+          <div style={{fontSize:11.5,color:$.L3,marginTop:2}}>{it.qty && it.unit_price ? `${it.qty} × ${fmt(it.unit_price)} ﷼` : ""}{it.vat==="incl"?" · شامل الضريبة":it.vat==="excl"?" · قبل الضريبة":""}</div>
+        </div>
+        <div style={{textAlign:"left",flexShrink:0}}>
+          <div style={{fontSize:14,fontWeight:800,color:$.L1}}>{fmt(it.amount)} ﷼</div>
+          <div style={{marginTop:3}}><BasisChip basis={it.basis}/></div>
+        </div>
+      </div>
+      <OppSrcLinks sources={it.sources}/>
+    </div>
+  );
+}
+
+function OppDetails({o}) {
+  const d = o.details || {};
+  const b = d.budget || {};
+  const fin = d.financials || {};
+  const sc = fin.scenarios || {};
+  const cf = (fin.cashflow || {});
+  const chartData = ((cf.base && cf.base.series) || []).map((p,i)=>({m:p.m, base:p.cash, conservative:cf.conservative && cf.conservative.series[i] ? cf.conservative.series[i].cash : null}));
+  const SCN = [["conservative","متحفظ",$.orange],["base","أساسي",$.blue],["optimistic","متفائل",$.green]];
+  const st = oppStyle(o.model_type);
+  return (
+    <div style={{padding:`0 ${sp[5]}px ${sp[8]}px`}}>
+      <div style={{background:`linear-gradient(135deg,${st.g[0]},${st.g[1]})`,borderRadius:18,padding:sp[5],marginBottom:sp[5],display:"flex",alignItems:"center",justifyContent:"space-between",gap:sp[3]}}>
+        <div style={{minWidth:0}}>
+          <div style={{fontSize:11.5,fontWeight:700,color:"rgba(255,255,255,0.85)",marginBottom:4}}>{o.model_type_label} · {(o.cities||[]).join("، ")}</div>
+          <div style={{fontSize:19,fontWeight:800,color:"#fff",lineHeight:1.4}}>{o.name}</div>
+        </div>
+        <OppScore score={o.score} size={56}/>
+      </div>
+
+      <Card style={{padding:sp[4],marginBottom:sp[5],background:$.F5,boxShadow:"none"}}>
+        <div style={{fontSize:12.5,fontWeight:800,color:$.L1,marginBottom:sp[3]}}>كيف حُسبت الدرجة ({o.score} من 100)</div>
+        <div style={{fontSize:11.5,color:$.L3,marginBottom:sp[3],lineHeight:1.6}}>الدرجة ترتيب داخلي للفرص وليست احتمال نجاح.</div>
+        {(o.score_breakdown||[]).map(r=>(
+          <div key={r.key} style={{marginBottom:sp[3]}}>
+            <div style={{display:"flex",justifyContent:"space-between",fontSize:12.5,marginBottom:3}}><span style={{fontWeight:700,color:$.L1}}>{r.label}</span><span style={{color:$.L2,fontWeight:700}}>{r.points} / {r.max}</span></div>
+            <div style={{background:$.F3,borderRadius:99,height:5,overflow:"hidden"}}><div style={{width:`${(r.points/r.max)*100}%`,height:"100%",background:$.purple,borderRadius:99}}/></div>
+            <div style={{fontSize:11.5,color:$.L3,marginTop:3,lineHeight:1.6}}>{r.reason}</div>
+          </div>
+        ))}
+      </Card>
+
+      <OppSec n={1} title="تعريف المشروع">
+        {d.definition && d.definition.sells && <div><b>ماذا سيبيع: </b>{d.definition.sells}</div>}
+        {d.definition && d.definition.buyers && <div><b>من سيشتري: </b>{d.definition.buyers}</div>}
+        {d.definition && d.definition.how && <div><b>كيف يعمل: </b>{d.definition.how}</div>}
+      </OppSec>
+
+      <OppSec n={2} title="نموذج التشغيل">
+        {d.operation && d.operation.daily && d.operation.daily.length>0 && <><b>التشغيل اليومي</b><OppList items={d.operation.daily}/></>}
+        {d.operation && d.operation.equipment && d.operation.equipment.length>0 && <><b>المعدات المطلوبة</b><OppList items={d.operation.equipment}/></>}
+        {d.operation && d.operation.processes && d.operation.processes.length>0 && <><b>العمليات الأساسية</b><OppList items={d.operation.processes}/></>}
+        <div><b>عدد الموظفين المتوقع: </b>{o.staff}</div>
+      </OppSec>
+
+      <OppSec n={3} title="خطة تأسيس المشروع">
+        {(d.steps||[]).length ? <div>{d.steps.map((s,i)=><div key={i} style={{display:"flex",gap:8,marginBottom:6}}><span style={{width:22,height:22,borderRadius:99,background:`${$.purple}18`,color:$.purple,fontSize:11.5,fontWeight:800,display:"flex",alignItems:"center",justifyContent:"center",flexShrink:0,marginTop:2}}>{i+1}</span><span>{s}</span></div>)}</div> : <OppEmpty>لم تتوفر خطوات مفصلة من المصادر.</OppEmpty>}
+      </OppSec>
+
+      <OppSec n={4} title="الميزانية التفصيلية">
+        <div style={{fontSize:12,color:$.L3,marginBottom:sp[2],lineHeight:1.7}}>كل سعر مصنّف: <BasisChip basis="verified"/> الرقم موجود في نص المصدر، <BasisChip basis="sourced"/> تقدير مبني على مصدر، <BasisChip basis="needs_quote"/> لا يوجد سعر موثوق ويلزم عرض سعر.</div>
+        <div style={{fontSize:13,fontWeight:800,color:$.L1,marginTop:sp[3]}}>تكاليف التأسيس</div>
+        {(b.setup_items||[]).map((it,i)=><OppBudgetRow key={i} it={it}/>)}
+        <div style={{fontSize:13,fontWeight:800,color:$.L1,marginTop:sp[4]}}>التكاليف التشغيلية الشهرية</div>
+        {(b.monthly_items||[]).map((it,i)=><OppBudgetRow key={i} it={{...it,qty:0}}/>)}
+        <div style={{background:$.F5,borderRadius:14,padding:sp[4],marginTop:sp[4]}}>
+          {[["تكاليف التأسيس",b.setup_total],[`رأس المال العامل (${b.working_capital_months} أشهر من المصاريف الثابتة)`,b.working_capital],["احتياطي الطوارئ (جزء من رأس مالك)",b.reserve]].map(([l,v],i)=>(
+            <div key={i} style={{display:"flex",justifyContent:"space-between",fontSize:13,padding:"3px 0"}}><span>{l}</span><b>{fmt(v)} ﷼</b></div>
+          ))}
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:14,padding:"6px 0 3px",marginTop:4,borderTop:`1px solid ${$.sepL}`}}><b>إجمالي رأس المال المستخدم</b><b style={{color:$.purple}}>{fmt(b.used)} ﷼ ({o.usage_pct}%)</b></div>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:13,padding:"3px 0"}}><span>المتبقي غير المخصص</span><b>{fmt(b.remaining)} ﷼</b></div>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:13,padding:"3px 0"}}><span>رأس المال المدخل</span><b>{fmt(b.capital)} ﷼</b></div>
+        </div>
+      </OppSec>
+
+      <OppSec n={5} title="الإيرادات والأرباح">
+        <div style={{overflowX:"auto"}}>
+          <div style={{display:"grid",gridTemplateColumns:"1.3fr 1fr 1fr 1fr",gap:4,fontSize:12,minWidth:300}}>
+            <div/>{SCN.map(([k,l,c])=><div key={k} style={{textAlign:"center",fontWeight:800,color:c,padding:"4px 0"}}>{l}</div>)}
+            {[["وحدات شهرياً","units"],["الإيراد","revenue"],["التكاليف المتغيرة","variable_costs"],["المصاريف الثابتة","fixed_costs"],["صافي الربح التشغيلي","net_operating_profit"]].map(([l,key])=>(
+              <Fragment key={key}><div style={{color:$.L3,padding:"6px 0",fontWeight:key==="net_operating_profit"?800:500}}>{l}</div>{SCN.map(([k])=><div key={k} style={{textAlign:"center",padding:"6px 0",fontWeight:key==="net_operating_profit"?800:600,color:key==="net_operating_profit"?(sc[k]&&sc[k][key]>=0?$.green:$.red):$.L1}}>{sc[k]?fmt(sc[k][key]):"-"}</div>)}</Fragment>
+            ))}
+            <div style={{color:$.L3,padding:"6px 0"}}>هامش الربح الصافي</div>{SCN.map(([k])=><div key={k} style={{textAlign:"center",padding:"6px 0",fontWeight:600}}>{sc[k]?Math.round(sc[k].net_margin*100)+"%":"-"}</div>)}
+            <div style={{color:$.L3,padding:"6px 0"}}>الاسترداد (شهر)</div>{SCN.map(([k])=><div key={k} style={{textAlign:"center",padding:"6px 0",fontWeight:600}}>{cf[k]&&cf[k].payback_months?cf[k].payback_months:"أكثر من 36"}</div>)}
+          </div>
+        </div>
+        <div style={{marginTop:sp[3]}}><b>نقطة التعادل: </b>{fin.breakeven_units?fmt(fin.breakeven_units):"-"} {d.unit&&d.unit.name} شهرياً (إيراد نحو {fin.breakeven_revenue?fmt(fin.breakeven_revenue):"-"} ﷼)</div>
+        {d.unit && <div><b>اقتصاديات الوحدة: </b>سعر البيع {fmt(d.unit.price)} ﷼ ({d.unit.price_basis_label}) وتكلفتها المتغيرة {fmt(d.unit.var_cost)} ﷼.</div>}
+        {d.unit && d.unit.demand_basis && <div><b>أساس الطلب المفترض: </b>{d.unit.demand_basis}</div>}
+        {chartData.length>0 && (
+          <div style={{marginTop:sp[4]}}>
+            <div style={{fontSize:12.5,fontWeight:800,color:$.L1,marginBottom:6}}>الرصيد النقدي المتوقع (24 شهراً)</div>
+            <div style={{height:190,direction:"ltr"}}>
+              <ResponsiveContainer width="100%" height="100%">
+                <LineChart data={chartData} margin={{top:5,right:8,left:0,bottom:0}}>
+                  <CartesianGrid strokeDasharray="3 3" stroke={$.F3}/>
+                  <XAxis dataKey="m" tick={{fontSize:10,fill:$.L3}} interval={3}/>
+                  <YAxis tick={{fontSize:10,fill:$.L3}} width={52} tickFormatter={v=>Math.abs(v)>=1000?Math.round(v/1000)+"k":v}/>
+                  <Tooltip formatter={(v)=>fmt(v)+" ﷼"} labelFormatter={(l)=>"الشهر "+l}/>
+                  <Line type="monotone" dataKey="base" name="أساسي" stroke={$.blue} strokeWidth={2.5} dot={false}/>
+                  <Line type="monotone" dataKey="conservative" name="متحفظ" stroke={$.orange} strokeWidth={2} dot={false}/>
+                </LineChart>
+              </ResponsiveContainer>
+            </div>
+            {cf.conservative && <div style={{fontSize:12,color:cf.conservative.survives?$.L3:$.orange,marginTop:4,lineHeight:1.6}}>{cf.conservative.survives?`في السيناريو المتحفظ يبقى الرصيد موجباً (أدنى رصيد ${fmt(cf.conservative.min_cash)} ﷼).`:`في السيناريو المتحفظ قد ينخفض الرصيد إلى ${fmt(cf.conservative.min_cash)} ﷼ في الشهر ${cf.conservative.min_cash_month}.`}</div>}
+          </div>
+        )}
+        <div style={{marginTop:sp[4],background:$.F5,borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`}}>
+          <div style={{fontSize:12,fontWeight:800,color:$.L1,marginBottom:4}}>المعادلات المستخدمة</div>
+          {(fin.formulas||[]).map((f,i)=><div key={i} style={{fontSize:11.5,color:$.L3,lineHeight:1.7,marginBottom:3}}>• {f}</div>)}
+        </div>
+      </OppSec>
+
+      <OppSec n={6} title="دراسة السوق">
+        {d.market && d.market.demand && <div><b>الطلب: </b>{d.market.demand}</div>}
+        {d.market && d.market.targets && <div><b>العملاء المستهدفون: </b>{d.market.targets}</div>}
+        {d.market && d.market.location_advice && <div><b>الموقع المناسب: </b>{d.market.location_advice}</div>}
+        {d.market && d.market.size_note && <div><b>حجم السوق (من مصدر): </b>{d.market.size_note}</div>}
+        <div style={{marginTop:sp[2]}}><b>المنافسون: </b>{d.market && d.market.competitors && d.market.competitors.length ? d.market.competitors.map((c,i)=><div key={i} style={{marginTop:4}}>{c.name}<OppSrcLinks sources={c.sources}/></div>) : "لم نجد منافسين موثقين بمصادر في هذا البحث"}</div>
+        <div style={{fontSize:12,color:$.L3,marginTop:4}}>{d.market && d.market.competition_note}</div>
+      </OppSec>
+
+      <OppSec n={7} title="الموردون">
+        {(d.suppliers||[]).length ? d.suppliers.map((s,i)=><div key={i} style={{marginBottom:sp[2]}}><b>{s.name}</b>{s.what?` — ${s.what}`:""}<OppSrcLinks sources={s.sources}/></div>) : <OppEmpty>لم نجد موردين موثقين بمصادر في هذا البحث. اطلب عروض أسعار مباشرة من موردين محليين للبنود المصنّفة «يحتاج عرض سعر».</OppEmpty>}
+      </OppSec>
+
+      <OppSec n={8} title="المتطلبات النظامية">
+        {(d.permits||[]).length ? d.permits.map((p,i)=><div key={i} style={{marginBottom:sp[2]}}><b>{p.name}</b>{p.authority?` — ${p.authority}`:""}{p.note?<div style={{fontSize:12.5,color:$.L3}}>{p.note}</div>:null}{p.sources && p.sources.length ? <OppSrcLinks sources={p.sources}/> : <div style={{fontSize:11.5,color:$.orange}}>غير موثّق بمصدر، راجع الجهة قبل البدء</div>}</div>) : <OppEmpty>لم تظهر اشتراطات موثقة في البحث. تأكد من الترخيص المطلوب لهذا النشاط قبل أي التزام.</OppEmpty>}
+        <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:sp[2]}}>
+          {[["منصة بلدي","https://balady.gov.sa"],["منشآت","https://www.monshaat.gov.sa"],["وزارة التجارة","https://mc.gov.sa"]].map(([t,u])=><a key={u} href={u} target="_blank" rel="noopener noreferrer" style={{fontSize:11.5,color:$.blue,textDecoration:"none",background:`${$.blue}10`,borderRadius:8,padding:"3px 10px"}}>{t}</a>)}
+        </div>
+      </OppSec>
+
+      <OppSec n={9} title="المخاطر">
+        {(d.risks||[]).map((r,i)=><div key={i} style={{marginBottom:sp[3]}}><div style={{display:"flex",gap:6}}><AlertTriangle size={14} color={$.orange} style={{flexShrink:0,marginTop:4}}/><b>{r.risk}</b></div>{r.mitigation && <div style={{fontSize:12.5,color:$.L2,marginRight:20}}>الحل: {r.mitigation}</div>}</div>)}
+        {(o.warnings||[]).map((w,i)=><div key={i} style={{fontSize:12.5,color:$.orange,marginBottom:4}}>⚠ {w}</div>)}
+      </OppSec>
+
+      <OppSec n={10} title="خطة التنفيذ الزمنية">
+        {(d.timeline||[]).length ? d.timeline.map((t,i)=><div key={i} style={{marginBottom:sp[3]}}><div style={{display:"flex",justifyContent:"space-between"}}><b>{t.phase}</b><span style={{fontSize:12,color:$.L3}}>{t.weeks} {t.weeks===1?"أسبوع":"أسابيع"}</span></div><OppList items={t.tasks}/></div>) : <OppEmpty>لم تتوفر خطة زمنية مفصلة.</OppEmpty>}
+      </OppSec>
+
+      <OppSec n={11} title="المصادر">
+        <div style={{fontSize:12,color:$.L3,marginBottom:sp[2]}}>نتائج بحث حي تم الاطلاع عليها وقت الدراسة. افتح المصدر وتأكد من السعر قبل الشراء.</div>
+        {(d.sources||[]).map((s,i)=>(
+          <div key={i} style={{padding:`${sp[2]}px 0`,borderBottom:`0.5px solid ${$.sepL}`}}>
+            <a href={s.url} target="_blank" rel="noopener noreferrer" style={{fontSize:13,fontWeight:700,color:$.blue,textDecoration:"none",lineHeight:1.5,display:"block"}}>{s.title}</a>
+            <div style={{fontSize:11,color:$.L3,direction:"ltr",textAlign:"right",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{s.url}</div>
+            <div style={{fontSize:11.5,color:$.L3,marginTop:2}}>اطُّلع عليه: {s.retrieved} · استُخدم في: {(s.used_for||[]).join("، ")}</div>
+          </div>
+        ))}
+      </OppSec>
+    </div>
+  );
+}
+
+function OppSummary({s, quota}) {
+  const items = [["رأس المال", `${fmt(s.capital)} ﷼`], ["فرص تم تحليلها", s.analyzed], ["اجتازت التحقق", s.passed], ["عمليات البحث", s.searches]];
+  return (
+    <Card style={{padding:sp[5],marginBottom:sp[4],border:`1.5px solid ${$.purple}25`,background:`${$.purple}06`}}>
+      <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:sp[3],marginBottom:sp[3]}}>
+        {items.map(([l,v])=><div key={l} style={{background:$.surface,borderRadius:12,padding:`${sp[3]}px`}}><div style={{fontSize:10.5,color:$.L4,marginBottom:2}}>{l}</div><div style={{fontSize:16,fontWeight:800,color:$.L1}}>{v}</div></div>)}
+      </div>
+      <div style={{fontSize:12,color:$.L3,lineHeight:1.7}}>
+        بحث حي في {s.sources} مصدراً · آخر تحديث للبيانات: {gregorianDate(new Date(s.updated_at))}
+      </div>
+    </Card>
+  );
+}
+
 const SUG_SECTOR_OPTIONS = [...SECTOR_OPTIONS, ...SUG_SECTOR_EXTRA];
 
 function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleFavorite, onAnalyze, analysesCount, analyses, onViewAnalysis}) {
@@ -4468,8 +4833,16 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
   const [analyzingKey,setAnalyzingKey]=useState(null);
   const [anCity,setAnCity]=useState("");
   const [anErr,setAnErr]=useState(null);
+  const [quota,setQuota]=useState(_sugCache ? (_sugCache.quota || null) : null);
+  const [detail,setDetail]=useState(null);
 
-  useEffect(()=>{ _sugCache = { budget, city, sector, targetProfit, operator, premises, result }; }, [budget, city, sector, targetProfit, operator, premises, result]);
+  useEffect(()=>{ _sugCache = { budget, city, sector, targetProfit, operator, premises, result, quota }; }, [budget, city, sector, targetProfit, operator, premises, result, quota]);
+  useEffect(()=>{
+    if (!user) return;
+    let alive = true;
+    apiCallAuth("suggest", { action:"quota" }).then(r=>{ if (alive && r && r.quota) setQuota(r.quota); }).catch(()=>{});
+    return ()=>{ alive = false; };
+  }, [user && user.id, isPremium]);
   useEffect(()=>{ _sugOpenView = null; }, []);
 
   function handleBudgetChange(e) {
@@ -4479,19 +4852,37 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
   }
 
   async function go() {
-    if (!isPremium) { onNeedUpgrade(); return; }
+    if (!user) { setErr("سجّل الدخول أولاً لاستخدام الاقتراحات"); return; }
     if (!budget.trim() || busy) return;
+    if (quota && quota.remaining <= 0) {
+      if (!isPremium) { onNeedUpgrade(); return; }
+      setErr("استخدمت كل طلبات الاقتراحات في اشتراكك. تتجدد مع اشتراكك القادم."); return;
+    }
     setBusy(true); setErr(null); setResult(null); setConfirmKey(null);
     try {
       const cleanBudget = budget.replace(/,/g, "");
-      const r = await apiCall("suggest", { budget:cleanBudget, city:city||null, sector:sector||null, target_profit:targetProfit?targetProfit.replace(/,/g,""):null, operator:operator||null, premises:premises||null });
-      setResult({ ...r, _meta: { budget: cleanBudget, city: city || "", sector: sector || "" } });
-    } catch(e) { setErr(e.message); }
+      const r = await apiCallAuth("suggest", {
+        budget: cleanBudget, sector: sector || null,
+        city: isPremium ? (city || null) : null,
+        target_profit: isPremium && targetProfit ? targetProfit.replace(/,/g,"") : null,
+        operator: isPremium ? (operator || null) : null,
+        premises: isPremium ? (premises || null) : null,
+        avoid: (result && result.opportunities ? result.opportunities.map(o=>o.name) : [])
+      });
+      if (r.quota) setQuota(r.quota);
+      if (!r.opportunities || !r.opportunities.length) { setErr(r.error || "لم نجد فرصاً موثقة تناسب هذا المبلغ"); return; }
+      setResult({ ...r, _meta: { budget: cleanBudget, city: isPremium ? (city || "") : "", sector: sector || "" } });
+    } catch(e) {
+      if (e.data && e.data.quota) setQuota(e.data.quota);
+      if (e.code === "QUOTA" && !isPremium) onNeedUpgrade();
+      setErr(e.message);
+    }
     finally { setBusy(false); }
   }
 
   // تحليل فكرة: يستخدم نفس مسار «حلّل مشروعك»، وبعد النجاح يُخصم من الأعداد ويُحفظ في تحليلاتي والمستشار
   async function runAnalysis(key, s, meta) {
+    if (!isPremium) { onNeedUpgrade(); return; }
     if (analyzingKey) return;
     const limit = isPremium ? PREMIUM_ANALYSES : FREE_ANALYSES;
     if (analysesCount >= limit) { if (!isPremium) onNeedUpgrade(); return; }
@@ -4501,7 +4892,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
     try {
       const cityName = anCity || (meta && meta.city) || "الرياض";
       // القطاع: اللي اختاره الشخص، وإلا القطاع المرتبط بالفكرة (لو معروف)، وإلا هامور يحدده من اسم الفكرة
-      const chosenSector = (meta && meta.sector) || (s.sector && SUG_SECTOR_OPTIONS.includes(s.sector) ? s.sector : null);
+      const chosenSector = (meta && meta.sector) || (s.sector_key && SUG_SECTOR_OPTIONS.includes(s.sector_key) ? s.sector_key : (s.sector && SUG_SECTOR_OPTIONS.includes(s.sector) ? s.sector : null));
       const r = await apiCall("analyze", { idea:s.name, sector:chosenSector, city:cityName, budget:cleanBudget, extras:null });
       const analysis = { ...r, idea:s.name, sector:chosenSector || r._sector || "", city:cityName, budget:cleanBudget };
       let saved = analysis;
@@ -4526,6 +4917,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
     const doneAnalysis = analyzedByKey[key] || null;
     return {
       analyzed: !!doneAnalysis,
+      locked: !isPremium,
       onView: () => { if (doneAnalysis && onViewAnalysis) onViewAnalysis(doneAnalysis); },
       limit,
       remaining: Math.max(0, limit - analysesCount),
@@ -4577,26 +4969,37 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
 
         {view === "new" && (
           <>
-            {!isPremium && (
-              <Card style={{padding:sp[5],border:`1.5px solid ${$.orange}30`,background:`${$.orange}08`,marginBottom:sp[5],textAlign:"center"}}>
-                <Crown size={28} color={$.orange} style={{marginBottom:sp[2]}}/>
-                <div style={{fontSize:15,fontWeight:800,color:$.L1,marginBottom:sp[1]}}>قسم خاص بالمشتركين</div>
-                <p style={{fontSize:13,color:$.L3,lineHeight:1.7,marginBottom:sp[4]}}>اشترك للحصول على اقتراحات مشاريع مخصصة لميزانيتك ومدينتك</p>
-                <button onClick={onNeedUpgrade} style={{background:$.orange,color:"#fff",border:"none",borderRadius:12,padding:`${sp[3]}px ${sp[6]}px`,fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>اشترك الآن</button>
-              </Card>
-            )}
+            <Card style={{padding:sp[4],border:`1.5px solid ${isPremium?$.purple:$.orange}30`,background:`${isPremium?$.purple:$.orange}08`,marginBottom:sp[4]}}>
+              <div style={{display:"flex",alignItems:"center",gap:sp[3]}}>
+                {isPremium ? <Crown size={22} color={$.purple} style={{flexShrink:0}}/> : <Lightbulb size={22} color={$.orange} style={{flexShrink:0}}/>}
+                <div style={{flex:1}}>
+                  {isPremium ? (
+                    <>
+                      <div style={{fontSize:14,fontWeight:800,color:$.L1}}>{quota ? `تبقّى لك ${quota.remaining} من ${quota.limit} طلبات اقتراحات` : "اقتراحات المشتركين"}</div>
+                      <div style={{fontSize:12,color:$.L3,lineHeight:1.7,marginTop:2}}>حتى 6 فرص موثقة في كل طلب، مع كل المدخلات وإمكانية تحليل أي فكرة.</div>
+                    </>
+                  ) : (
+                    <>
+                      <div style={{fontSize:14,fontWeight:800,color:$.L1}}>{quota && quota.remaining<=0 ? "استخدمت طلبك المجاني" : "لك طلب اقتراحات مجاني واحد"}</div>
+                      <div style={{fontSize:12,color:$.L3,lineHeight:1.7,marginTop:2}}>يعرض 3 فرص موثقة بالميزانية والقطاع فقط، ولا يمكن تحليلها. الاشتراك يعطيك 7 طلبات، 6 فرص في كل طلب، وتحليل أي فكرة.</div>
+                    </>
+                  )}
+                </div>
+                {!isPremium && <button onClick={onNeedUpgrade} style={{background:$.orange,color:"#fff",border:"none",borderRadius:12,padding:`${sp[2]}px ${sp[4]}px`,fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit",flexShrink:0}}>اشترك</button>}
+              </div>
+            </Card>
 
-            <Card style={{padding:sp[5],marginBottom:sp[5],opacity:isPremium?1:0.55,pointerEvents:isPremium?"auto":"none"}}>
-              <FormField label="الميزانية المتاحة بالريال" icon={<Briefcase size={14} color={$.L4}/>}>
+            <Card style={{padding:sp[5],marginBottom:sp[5]}}>
+              <FormField label="رأس المال المتاح بالريال" icon={<Briefcase size={14} color={$.L4}/>}>
                 <div style={{position:"relative"}}>
                   <input value={budget} onChange={handleBudgetChange} placeholder="150,000" inputMode="numeric" style={{...iStyle(),paddingLeft:sp[10],fontSize:17,fontWeight:600,direction:"ltr",textAlign:"right"}}/>
                   <div style={{position:"absolute",left:14,top:"50%",transform:"translateY(-50%)",pointerEvents:"none",fontSize:18,fontWeight:700,color:$.L3}}>﷼</div>
                 </div>
               </FormField>
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:sp[3]}}>
-                <FormField label="المدينة (اختياري)" icon={<MapPin size={14} color={$.L4}/>}>
+                <FormField label={isPremium?"المدينة (اختياري)":"المدينة (للمشتركين)"} icon={<MapPin size={14} color={$.L4}/>}>
                   <div style={{position:"relative"}}>
-                    <select value={city} onChange={e=>setCity(e.target.value)} style={{...iStyle(),paddingLeft:sp[8],cursor:"pointer",color:city?$.L1:$.L4}}>
+                    <select value={city} disabled={!isPremium} onChange={e=>setCity(e.target.value)} style={{...iStyle(),paddingLeft:sp[8],cursor:isPremium?"pointer":"not-allowed",opacity:isPremium?1:0.5,color:city?$.L1:$.L4}}>
                       <option value="">كل المدن</option>
                       {CITIES.map(c=><option key={c} value={c}>{c}</option>)}
                     </select>
@@ -4613,16 +5016,16 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
                   </div>
                 </FormField>
               </div>
-              <FormField label="الربح الشهري الذي تطمح له (اختياري)" icon={<Target size={14} color={$.L4}/>}>
+              <FormField label={isPremium?"الربح الشهري الذي تطمح له (اختياري)":"الربح الشهري المستهدف (للمشتركين)"} icon={<Target size={14} color={$.L4}/>}>
                 <div style={{position:"relative"}}>
-                  <input value={targetProfit} onChange={e=>{ const raw=e.target.value.replace(/\D/g,""); setTargetProfit(raw===""?"":numWithCommas(parseInt(raw))); }} placeholder="مثال: 15,000" inputMode="numeric" style={{...iStyle(),paddingLeft:sp[10],direction:"ltr",textAlign:"right"}}/>
+                  <input value={targetProfit} disabled={!isPremium} onChange={e=>{ const raw=e.target.value.replace(/\D/g,""); setTargetProfit(raw===""?"":numWithCommas(parseInt(raw))); }} placeholder="مثال: 15,000" inputMode="numeric" style={{...iStyle(),paddingLeft:sp[10],direction:"ltr",textAlign:"right"}}/>
                   <div style={{position:"absolute",left:14,top:"50%",transform:"translateY(-50%)",pointerEvents:"none",fontSize:18,fontWeight:700,color:$.L3}}>﷼</div>
                 </div>
               </FormField>
               <div style={{display:"grid",gridTemplateColumns:"1fr 1fr",gap:sp[3]}}>
-                <FormField label="من يدير المشروع؟ (اختياري)" icon={<Briefcase size={14} color={$.L4}/>}>
+                <FormField label={isPremium?"من يدير المشروع؟ (اختياري)":"من يدير المشروع؟ (للمشتركين)"} icon={<Briefcase size={14} color={$.L4}/>}>
                   <div style={{position:"relative"}}>
-                    <select value={operator} onChange={e=>setOperator(e.target.value)} style={{...iStyle(),paddingLeft:sp[8],cursor:"pointer",color:operator?$.L1:$.L4}}>
+                    <select value={operator} disabled={!isPremium} onChange={e=>setOperator(e.target.value)} style={{...iStyle(),paddingLeft:sp[8],cursor:isPremium?"pointer":"not-allowed",opacity:isPremium?1:0.5,color:operator?$.L1:$.L4}}>
                       <option value="">غير محدد</option>
                       <option value="self">أديره بنفسي</option>
                       <option value="staff">بموظفين / مدير</option>
@@ -4630,9 +5033,9 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
                     <ChevronDown size={13} color={$.L4} style={{position:"absolute",left:14,top:"50%",transform:"translateY(-50%)",pointerEvents:"none"}}/>
                   </div>
                 </FormField>
-                <FormField label="الموقع (اختياري)" icon={<MapPin size={14} color={$.L4}/>}>
+                <FormField label={isPremium?"الموقع (اختياري)":"الموقع (للمشتركين)"} icon={<MapPin size={14} color={$.L4}/>}>
                   <div style={{position:"relative"}}>
-                    <select value={premises} onChange={e=>setPremises(e.target.value)} style={{...iStyle(),paddingLeft:sp[8],cursor:"pointer",color:premises?$.L1:$.L4}}>
+                    <select value={premises} disabled={!isPremium} onChange={e=>setPremises(e.target.value)} style={{...iStyle(),paddingLeft:sp[8],cursor:isPremium?"pointer":"not-allowed",opacity:isPremium?1:0.5,color:premises?$.L1:$.L4}}>
                       <option value="">غير محدد</option>
                       <option value="own">عندي موقع جاهز</option>
                       <option value="rent">سأستأجر</option>
@@ -4644,29 +5047,22 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
               </div>
               {err && <div style={{marginTop:sp[3],background:`${$.red}09`,border:`1px solid ${$.red}25`,borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`,fontSize:13,color:$.red,lineHeight:1.6}}>{err}</div>}
               <button onClick={go} disabled={!budget.trim()||busy} style={{width:"100%",marginTop:sp[4],background:budget.trim()&&!busy?"linear-gradient(145deg,#AF52DE,#7830B0)":$.F3,color:budget.trim()&&!busy?"#fff":$.L4,border:"none",borderRadius:14,padding:`${sp[4]}px`,fontSize:15,fontWeight:700,cursor:budget.trim()&&!busy?"pointer":"not-allowed",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:sp[2]}}>
-                {busy?<><Spinner sz={16}/>جاري إعداد الاقتراحات…</>:<><Sparkles size={16}/>اقترح لي مشاريع</>}
+                {busy?<><Spinner sz={16}/>جاري البحث والتحليل… قد يستغرق حتى دقيقة</>:<><Search size={16}/>ابحث عن الفرص</>}
               </button>
             </Card>
 
-            {result && (
+            {result && result.opportunities && (
               <>
-                {result.budget_assessment && (
-                  <Card style={{padding:sp[5],marginBottom:sp[4],border:`1.5px solid ${$.purple}25`,background:`${$.purple}06`}}>
-                    <div style={{display:"flex",alignItems:"center",gap:6,marginBottom:sp[2]}}>
-                      <Info size={15} color={$.purple}/>
-                      <span style={{fontSize:13,fontWeight:800,color:$.purple}}>تقييم ميزانيتك</span>
-                    </div>
-                    <p style={{fontSize:14,color:$.L1,lineHeight:1.8}}>{result.budget_assessment}</p>
-                  </Card>
-                )}
-                <div style={{display:"grid",gridTemplateColumns:screen.isDesktop?"1fr 1fr":"1fr",gap:sp[3]}}>
-                  {(result.suggestions||[]).map((s,i)=>(
-                    <SuggestionCard
-                      key={i}
-                      s={s}
-                      isFav={favKeys.has(favKey(s.name))}
-                      onToggleFav={()=>onToggleFavorite(s, resultMeta)}
-                      an={anFor(s, resultMeta)}
+                <OppSummary s={result.summary} quota={quota}/>
+                <div style={{display:"grid",gridTemplateColumns:screen.isDesktop?"1fr 1fr":"1fr",gap:sp[3],alignItems:"start"}}>
+                  {result.opportunities.map((o)=>(
+                    <OppCard
+                      key={o.id}
+                      o={o}
+                      isFav={favKeys.has(favKey(o.name))}
+                      onToggleFav={()=>onToggleFavorite(o, resultMeta)}
+                      onOpen={()=>setDetail(o)}
+                      an={anFor(o, resultMeta)}
                     />
                   ))}
                 </div>
@@ -4675,7 +5071,14 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
                     {result.notes.map((n,i)=><div key={i} style={{fontSize:12.5,color:$.L2,lineHeight:1.8,marginBottom:i<result.notes.length-1?6:0}}>• {n}</div>)}
                   </Card>
                 )}
-                <p style={{fontSize:11,color:$.L4,textAlign:"center",marginTop:sp[5],lineHeight:1.7}}>الأرقام تقديرية مبنية على متوسطات السوق. ننصح بدراسة جدوى تفصيلية قبل أي قرار استثماري.</p>
+                {!isPremium && (
+                  <Card style={{padding:sp[5],marginTop:sp[4],textAlign:"center",border:`1.5px solid ${$.orange}30`,background:`${$.orange}08`}}>
+                    <Crown size={26} color={$.orange} style={{marginBottom:sp[2]}}/>
+                    <div style={{fontSize:15,fontWeight:800,color:$.L1,marginBottom:sp[1]}}>هذه 3 فرص من طلبك المجاني</div>
+                    <p style={{fontSize:13,color:$.L3,lineHeight:1.7,marginBottom:sp[3]}}>اشترك لتحصل على 7 طلبات جديدة، وحتى 6 فرص في كل طلب، وتحليل أي فكرة منها بالتفصيل.</p>
+                    <button onClick={onNeedUpgrade} style={{background:$.orange,color:"#fff",border:"none",borderRadius:12,padding:`${sp[3]}px ${sp[6]}px`,fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>اشترك الآن</button>
+                  </Card>
+                )}
               </>
             )}
           </>
@@ -4694,13 +5097,11 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
                 {favs.map(f=>{
                   const meta = { budget: f.budget || "", city: f.city || "", sector: f.sectorFilter || "" };
                   return (
-                    <SuggestionCard
-                      key={f.id}
-                      s={f}
-                      isFav={true}
-                      onToggleFav={()=>onToggleFavorite(f, meta)}
-                      an={anFor(f, meta)}
-                    />
+                    f.details ? (
+                      <OppCard key={f.id} o={f} isFav={true} onToggleFav={()=>onToggleFavorite(f, meta)} onOpen={()=>setDetail(f)} an={anFor(f, meta)}/>
+                    ) : (
+                      <SuggestionCard key={f.id} s={f} isFav={true} onToggleFav={()=>onToggleFavorite(f, meta)} an={anFor(f, meta)}/>
+                    )
                   );
                 })}
               </div>
@@ -4709,6 +5110,9 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
           )
         )}
       </div>
+      <Sheet open={!!detail} onClose={()=>setDetail(null)}>
+        {detail && <OppDetails o={detail}/>}
+      </Sheet>
     </div>
   );
 }
