@@ -234,7 +234,7 @@ export function validatePlan(plan, K, ctx = {}) {
   if (base.net_margin > cap) warnings.push(`هامش الربح الصافي المفترض (${Math.round(base.net_margin * 100)}%) أعلى من متوسط هذا النوع من الأنشطة، يحتاج مراجعة`);
   const pb = plan.financials.cashflow.base.payback_months;
   if (pb === null || pb > RULES.MAX_PAYBACK_MONTHS) problems.push("مدة استرداد رأس المال أطول من 5 سنوات");
-  if (plan.verification.sourced_share < RULES.MIN_SOURCED_SHARE) problems.push("نسبة التكاليف المدعومة بمصادر أقل من الحد الأدنى");
+  if (plan.verification.sourced_share < RULES.MIN_SOURCED_SHARE) warnings.push("معظم الأسعار تحتاج عرض سعر فعلي (المدعوم بمصدر " + Math.round(plan.verification.sourced_share * 100) + "% فقط من الميزانية). تأكد منها قبل أي التزام.");
   if (!plan.financials.cashflow.conservative.survives) warnings.push("في السيناريو المتحفظ قد تنفد السيولة في بداية التشغيل: ابدأ بأقل نفقات ثابتة");
   if (plan.budget.usage < RULES.MIN_USE) warnings.push(`الفرصة الموثقة تستوعب ${Math.round(plan.budget.usage * 100)}% فقط من رأس المال؛ لم نضف مصروفات لإكمال المبلغ`);
   return { ok: problems.length === 0, problems, warnings };
