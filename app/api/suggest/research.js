@@ -16,6 +16,20 @@ export function extractJSON(text) {
 }
 
 // ─────────────── البحث ───────────────
+// حدّ التوازي للبحث: Linkup/Tavily يرجعان 429 لو أُرسلت كل الاستعلامات دفعة واحدة
+let _active = 0; const _waiters = [];
+async function limited(fn, max = 2) {
+  if (_active >= max) await new Promise(r => _waiters.push(r));
+  _active++;
+  try { return await fn(); }
+  finally { _active--; const n = _waiters.shift(); if (n) n(); }
+}
+async function postRetry(doFetch) {
+  let res = await doFetch();
+  if (res.status === 429) { await sleep(1300); res = await doFetch(); }
+  return res;
+}
+
 const _cache = new Map();           // تخزين مؤقت داخل نسخة الخادم (6 ساعات) لتوفير حصة البحث
 const CACHE_MS = 6 * 60 * 60 * 1000;
 
@@ -27,12 +41,12 @@ async function tavily(query, ms) {
   const key = process.env.TAVILY_API_KEY; if (!key) return null;
   const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms);
   try {
-    const res = await fetch("https://api.tavily.com/search", {
+    const res = await postRetry(() => fetch("https://api.tavily.com/search", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": `Bearer ${key}` },
       body: JSON.stringify({ api_key: key, query, search_depth: "basic", max_results: 6, include_answer: false }),
       signal: ctrl.signal
-    });
+    }));
     if (!res.ok) { console.error("Tavily", res.status); return null; }
     const data = await res.json();
     return (data.results || []).map(r => ({ title: String(r.title || "").slice(0, 120), url: r.url || "", text: String(r.content || "").slice(0, 700), engine: "tavily" }));
@@ -44,12 +58,12 @@ async function linkup(query, ms) {
   const key = process.env.LINKUP_API_KEY; if (!key) return null;
   const ctrl = new AbortController(); const t = setTimeout(() => ctrl.abort(), ms);
   try {
-    const res = await fetch("https://api.linkup.so/v1/search", {
+    const res = await postRetry(() => fetch("https://api.linkup.so/v1/search", {
       method: "POST",
       headers: { "Content-Type": "application/json", "Authorization": `Bearer ${key}` },
       body: JSON.stringify({ q: query, depth: "standard", outputType: "searchResults", includeImages: false }),
       signal: ctrl.signal
-    });
+    }));
     if (!res.ok) { console.error("Linkup", res.status); return null; }
     const data = await res.json();
     return (data.results || []).slice(0, 6).map(r => ({ title: String(r.name || r.title || "").slice(0, 120), url: r.url || "", text: String(r.content || r.snippet || "").slice(0, 700), engine: "linkup" }));
@@ -64,12 +78,12 @@ export async function searchOne(query, { engine = "any", ms = 9000 } = {}) {
   if (hit && Date.now() - hit.at < CACHE_MS) return { results: hit.results, cached: true };
   let results = null;
   if (engine === "both") {
-    const [a, b] = await Promise.all([tavily(query, ms), linkup(query, ms)]);
+    const [a, b] = await Promise.all([limited(() => tavily(query, ms)), limited(() => linkup(query, ms))]);
     results = [...(a || []), ...(b || [])];
     if (!a && !b) results = null;
   } else {
-    results = await tavily(query, ms);
-    if (!results || !results.length) { const l = await linkup(query, ms); if (l) results = l; }
+    results = await limited(() => tavily(query, ms));
+    if (!results || !results.length) { const l = await limited(() => linkup(query, ms)); if (l) results = l; }
   }
   if (results && results.length) _cache.set(ck, { at: Date.now(), results });
   return { results: results || [], cached: false, failed: results === null };
@@ -101,6 +115,16 @@ export function poolText(items, maxChars = 520) {
 }
 
 // ─────────────── الموديل ───────────────
+// مزوّد رصيده منتهٍ/مفتاحه مرفوض (401/402/403) يُتجاوز 30 دقيقة، ومزوّد تجاوز الحد (429) يُترك 20 ثانية
+const _cool = new Map();
+function coolUntil(name) { return _cool.get(name) || 0; }
+function noteFailure(name, msg) {
+  const m = /_FAIL_(\d{3})$/.exec(msg || "");
+  if (!m) return;
+  const st = +m[1];
+  if (st === 401 || st === 402 || st === 403) _cool.set(name, Date.now() + 30 * 60 * 1000);
+  else if (st === 429) _cool.set(name, Date.now() + 20 * 1000);
+}
 export function makeLLM({ remaining, errors }) {
   async function withRetry(fn, tries = 2) {
     let last;
@@ -110,7 +134,7 @@ export function makeLLM({ remaining, errors }) {
         last = e;
         const retryable = /_FAIL_(429|500|502|503|504|PARSE)$/.test(e.message || "");
         if (!retryable || i === tries - 1 || remaining() < 9000) break;
-        await sleep(700 * (i + 1));
+        await sleep(e.retryAfter ? Math.min(e.retryAfter * 1000 + 200, 4000) : 700 * (i + 1));
       }
     }
     throw last;
@@ -127,7 +151,7 @@ export function makeLLM({ remaining, errors }) {
         body: JSON.stringify({ model, messages: [{ role: "system", content: sys }, { role: "user", content: usr }], temperature, max_tokens: maxTokens, response_format: { type: "json_object" }, ...extra }),
         signal: ctrl.signal
       });
-      if (!res.ok) throw new Error(`${name}_FAIL_${res.status}`);
+      if (!res.ok) { const err = new Error(`${name}_FAIL_${res.status}`); err.retryAfter = Number(res.headers && res.headers.get && res.headers.get("retry-after")) || 0; throw err; }
       const data = await res.json();
       const parsed = extractJSON(data.choices?.[0]?.message?.content);
       if (!parsed || (validate && !validate(parsed))) throw new Error(`${name}_FAIL_PARSE`);
@@ -167,11 +191,17 @@ export function makeLLM({ remaining, errors }) {
       { name: "Zai", on: !!env.ZAI_API_KEY, run: () => withRetry(() => openai({ name: "ZAI", url: "https://api.z.ai/api/paas/v4/chat/completions", key: env.ZAI_API_KEY, model: env.ZAI_MODEL || "glm-4.5-flash", capMs, sys, usr, maxTokens, temperature, validate, extra: { thinking: { type: "disabled" } } })) }
     ].filter(p => p.on);
     if (!all.length) throw new Error("NO_AI_KEYS");
-    const order = all.map((_, i) => all[(i + offset) % all.length]);
+    let order = all.map((_, i) => all[(i + offset) % all.length]);
+    const now = Date.now();
+    const ready = order.filter(p => coolUntil(p.name) <= now);
+    const hardDead = order.filter(p => coolUntil(p.name) - now > 60 * 1000);   // مرفوض/منتهي الرصيد
+    // لو كلهم في فترة انتظار قصيرة جرّبهم كلهم، أما المنتهي رصيده فلا يُجرَّب
+    order = ready.length ? ready : order.filter(p => !hardDead.includes(p));
+    if (!order.length) throw new Error("ALL_PROVIDERS_FAILED: " + (errors.join(" | ") || "كل المزودين غير متاحين"));
     for (const p of order) {
       if (remaining() < 5000) { errors.push(p.name + "_SKIPPED_NO_TIME"); break; }
       try { return await p.run(); }
-      catch (e) { const m = e.message || String(e); errors.push(m); console.log(p.name + " failed (" + m + ")"); }
+      catch (e) { const m = e.message || String(e); errors.push(m); noteFailure(p.name, m); console.log(p.name + " failed (" + m + ")"); }
     }
     throw new Error("ALL_PROVIDERS_FAILED: " + errors.join(" | "));
   };
