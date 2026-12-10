@@ -4827,6 +4827,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
   const [premises,setPremises]=useState(_sugCache ? (_sugCache.premises || "") : "");
   const [busy,setBusy]=useState(false);
   const [err,setErr]=useState(null);
+  const [rejList,setRejList]=useState([]);
   const [result,setResult]=useState(_sugCache ? _sugCache.result : null);
   const [view,setView]=useState(_sugOpenView || "new"); // "new" = اقتراحات جديدة، "fav" = المفضلة
   const [confirmKey,setConfirmKey]=useState(null);
@@ -4858,7 +4859,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
       if (!isPremium) { onNeedUpgrade(); return; }
       setErr("استخدمت كل طلبات الاقتراحات في اشتراكك. تتجدد مع اشتراكك القادم."); return;
     }
-    setBusy(true); setErr(null); setResult(null); setConfirmKey(null);
+    setBusy(true); setErr(null); setRejList([]); setResult(null); setConfirmKey(null);
     try {
       const cleanBudget = budget.replace(/,/g, "");
       const r = await apiCallAuth("suggest", {
@@ -4870,7 +4871,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
         avoid: (result && result.opportunities ? result.opportunities.map(o=>o.name) : [])
       });
       if (r.quota) setQuota(r.quota);
-      if (!r.opportunities || !r.opportunities.length) { setErr(r.error || "لم نجد فرصاً موثقة تناسب هذا المبلغ"); return; }
+      if (!r.opportunities || !r.opportunities.length) { setErr(r.error || "لم نجد فرصاً موثقة تناسب هذا المبلغ"); setRejList(Array.isArray(r.rejected) ? r.rejected.slice(0,8) : []); return; }
       setResult({ ...r, _meta: { budget: cleanBudget, city: isPremium ? (city || "") : "", sector: sector || "" } });
     } catch(e) {
       if (e.data && e.data.quota) setQuota(e.data.quota);
@@ -5045,7 +5046,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
                   </div>
                 </FormField>
               </div>
-              {err && <div style={{marginTop:sp[3],background:`${$.red}09`,border:`1px solid ${$.red}25`,borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`,fontSize:13,color:$.red,lineHeight:1.6}}>{err}</div>}
+              {err && <div style={{marginTop:sp[3],background:`${$.red}09`,border:`1px solid ${$.red}25`,borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`,fontSize:13,color:$.red,lineHeight:1.6}}>{err}{rejList.length>0 && <details style={{marginTop:sp[2],color:$.L2}}><summary style={{cursor:"pointer",fontWeight:600}}>لماذا استُبعدت الفرص؟</summary><ul style={{margin:`${sp[2]}px 0 0`,paddingInlineStart:18}}>{rejList.map((x,i)=><li key={i}><b>{x.name}</b>: {x.reason}</li>)}</ul></details>}</div>}
               <button onClick={go} disabled={!budget.trim()||busy} style={{width:"100%",marginTop:sp[4],background:budget.trim()&&!busy?"linear-gradient(145deg,#AF52DE,#7830B0)":$.F3,color:budget.trim()&&!busy?"#fff":$.L4,border:"none",borderRadius:14,padding:`${sp[4]}px`,fontSize:15,fontWeight:700,cursor:budget.trim()&&!busy?"pointer":"not-allowed",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:sp[2]}}>
                 {busy?<><Spinner sz={16}/>جاري البحث والتحليل… قد يستغرق حتى دقيقة</>:<><Search size={16}/>ابحث عن الفرص</>}
               </button>
