@@ -95,8 +95,13 @@ export const CAT_LABEL = SETUP_CATS;
 // ───────────────────────── بناء الخطة ومطابقة رأس المال ─────────────────────────
 // model = { setup:[{cat,name,qty,unit_price,scalable,src,vat,note}], monthly:[{cat,name,amount,scalable,src,note}],
 //           unit:{product,price,var_cost,units:{low,base,high},elasticity}, min_scale, owner_hours }
-export function sanitizeModel(m) {
-  if (!m || typeof m !== "object") return null;
+export function sanitizeModel(m, diag) {
+  const fail = (why) => { if (diag) diag.reason = why; return null; };
+  if (!m || typeof m !== "object") return fail("الرد ليس كائناً صالحاً");
+  // قبول أسماء بديلة شائعة يستعملها الموديل
+  if (!Array.isArray(m.setup)) m = { ...m, setup: m.setup_items || m.startup || m.startup_costs || m.initial_costs || m.setup_costs };
+  if (!Array.isArray(m.monthly)) m = { ...m, monthly: m.monthly_items || m.monthly_costs || m.fixed_costs || m.opex };
+  if (!m.unit || typeof m.unit !== "object") m = { ...m, unit: m.unit_economics || m.revenue_unit || {} };
   const setup = (Array.isArray(m.setup) ? m.setup : []).map(it => ({
     cat: SETUP_CATS[it.cat] ? it.cat : "other",
     name: String(it.name || "").trim().slice(0, 90),
@@ -116,7 +121,11 @@ export function sanitizeModel(m) {
     note: String(it.note || "").trim().slice(0, 160)
   })).filter(it => it.name && it.amount > 0);
   const u = m.unit || {};
-  const units = u.units || {};
+  let units = u.units || u.monthly_units || u.volume || {};
+  if (typeof units === "number" || typeof units === "string") units = { base: units };
+  if (Array.isArray(units)) units = { low: units[0], base: units[1] != null ? units[1] : units[0], high: units[2] };
+  units = { low: units.low ?? units.conservative ?? units.min, base: units.base ?? units.mid ?? units.expected ?? units.medium, high: units.high ?? units.optimistic ?? units.max };
+  if (!num(units.base, 0) && (num(units.low, 0) || num(units.high, 0))) units.base = num(units.low, 0) && num(units.high, 0) ? (num(units.low, 0) + num(units.high, 0)) / 2 : (num(units.low, 0) || num(units.high, 0));
   const unit = {
     product: String(u.product || "").trim().slice(0, 140),
     unit_name: String(u.unit_name || "وحدة").trim().slice(0, 30),
@@ -127,7 +136,9 @@ export function sanitizeModel(m) {
     demand_basis: String(u.demand_basis || "").trim().slice(0, 300),
     price_src: Array.isArray(u.price_src) ? u.price_src : (u.price_src != null ? [u.price_src] : [])
   };
-  if (!setup.length || !unit.price || !unit.units.base) return null;
+  if (!setup.length) return fail("لا توجد بنود تأسيس بأسعار صالحة");
+  if (!unit.price) return fail("سعر بيع الوحدة مفقود");
+  if (!unit.units.base) return fail("عدد الوحدات الشهرية المتوقع مفقود");
   if (unit.units.low > unit.units.base) unit.units.low = unit.units.base;
   if (unit.units.high < unit.units.base) unit.units.high = unit.units.base;
   if (!unit.units.low) unit.units.low = Math.max(1, Math.round(unit.units.base * 0.6));
@@ -280,8 +291,9 @@ export function scorePlan(plan, ctx = {}) {
 
 // ───────────────────────── تجميع الخطة كاملة ─────────────────────────
 export function buildPlan(rawModel, K, pool, ctx = {}) {
-  const model = sanitizeModel(rawModel);
-  if (!model) return { ok: false, reason: "نموذج مالي غير مكتمل" };
+  const diag = {};
+  const model = sanitizeModel(rawModel, diag);
+  if (!model) return { ok: false, reason: "نموذج مالي غير مكتمل: " + (diag.reason || "") };
   const fit = fitToCapital(model, K);
   if (!fit.ok) return { ok: false, reason: fit.reason };
   const comp = fit.comp;
