@@ -308,6 +308,7 @@ export async function POST(req) {
 
     // ═══ 5-7) Feasibility + Capital Matching + Validation (لكل فرصة بالتوازي) ═══
     const results = [];
+    let modelFails = 0;
     await Promise.all(shortlist.map(async (c, idx) => {
       try {
         if (remaining() < 12000) { rejected.push({ name: c.name, reason: "لم يتسع الوقت لدراستها" }); return; }
@@ -384,7 +385,9 @@ export async function POST(req) {
         });
       } catch (e) {
         console.error("candidate failed", c.name, e.message);
-        rejected.push({ name: c.name, reason: "تعذّر إكمال دراستها" });
+        const isModel = /ALL_PROVIDERS_FAILED|NO_AI_KEYS/.test(e.message || "");
+        if (isModel) modelFails++;
+        rejected.push({ name: c.name, reason: isModel ? "خدمة الذكاء الاصطناعي مشغولة أو متوقفة مؤقتاً" : "تعذّر إكمال دراستها" });
       }
     }));
 
@@ -392,6 +395,10 @@ export async function POST(req) {
     const top = pickDiverse(results, L.results);
     if (!top.length) {
       await refundRun(db, user.id, quota.tier); reserved = null;
+      console.log("NONE_PASSED rejected=", JSON.stringify(rejected), "errors=", JSON.stringify(errors));
+      if (modelFails >= Math.ceil(shortlist.length / 2)) {
+        return Response.json({ error: "خدمة الذكاء الاصطناعي مشغولة الآن (تجاوز حد الاستخدام). لم تُستهلك محاولتك، أعد المحاولة بعد دقيقة.", code: "AI_BUSY", rejected, quota }, { status: 200 });
+      }
       return Response.json({ error: "حللنا الفرص لكن لم تجتز أي فرصة التحقق الكامل لهذا المبلغ. لم تُستهلك محاولتك، جرّب مبلغاً أو قطاعاً مختلفاً.", code: "NONE_PASSED", summary: { capital: K, analyzed: shortlist.length, passed: 0 }, rejected, quota }, { status: 200 });
     }
 
