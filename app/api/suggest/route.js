@@ -333,7 +333,7 @@ export async function POST(req) {
           operatorFit: useExtras && operator ? (c.operator_fit === "both" || c.operator_fit === operator) : false,
           marginCap
         });
-        if (!built.ok) { rejected.push({ name: c.name, reason: built.reason }); return; }
+        if (!built.ok) { console.log("PLAN_REJECT", c.name, built.reason, "keys=", Object.keys(m || {}).join(","), "unit=", JSON.stringify(m && m.unit).slice(0, 300), "setup_n=", Array.isArray(m && m.setup) ? m.setup.length : "none"); rejected.push({ name: c.name, reason: built.reason }); return; }
         const plan = built.plan;
         if (plan.score < RULES.MIN_SCORE) { rejected.push({ name: c.name, reason: "درجة التقييم منخفضة" }); return; }
 
