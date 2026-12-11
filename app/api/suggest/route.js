@@ -2,6 +2,8 @@ import { createClient } from "@supabase/supabase-js";
 import { SECTOR_FINANCIALS, getCityBrief } from "../data.js";
 import { RULES, buildPlan, pickDiverse, fitLabel, resolveSources, num, niceRound } from "./engine.js";
 import { searchOne, searchStatus, makePool, poolText, makeLLM } from "./research.js";
+import { extractPriceLines, classifySource, factClassOf, FACT_CLASS, checkLinks, LINK_LABEL, matchBalady, GOV_SOURCES, BALADY_META } from "./sources.js";
+import { researchItemPrices } from "./prices.js";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -130,7 +132,7 @@ ${poolText(pool.items, 480)}
 {"candidates":[{"name":"","model_type":"production|service|commerce|equipment|digital|rental|franchise|acquisition|b2b|agri|recycling|hospitality|food|maintenance|logistics|home","sector":"","summary":"جملتان","buyers":"من يشتري","how_it_works":"كيف يعمل يومياً","cities":["..."],"existence_src":[1],"why_worth":"","main_challenge":"","demand_strength":1,"competition_intensity":1,"operator_fit":"self|staff|both","cost_queries":["",""]}]}`;
 }
 
-function modelPrompt({ K, cand, city, snippets, targetNum }) {
+function modelPrompt({ K, cand, city, snippets, targetNum, priceLines = "" }) {
   return `رأس المال المتاح: ${nf(K)} ريال سعودي${city ? `، المدينة: ${city}` : ""}.
 الفرصة: ${cand.name}
 ${cand.summary}
@@ -140,10 +142,10 @@ ${targetNum > 0 ? `الربح الشهري المطلوب: ${nf(targetNum)} ري
 
 مصادر البحث المتاحة لك فقط (مرقّمة):
 ${snippets}
-
+${priceLines ? `\nسطور أسعار استُخرجت آلياً من المصادر أعلاه (للاستدلال؛ استخدم الرقم فقط إن كان السطر يخص البند نفسه):\n${priceLines}\n` : ""}
 ابنِ المدخلات المالية لهذا المشروع كما سيُنفّذ فعلاً. قواعد صارمة:
 1. التأسيس: setup بنود حقيقية (معدات، تجهيز، إيجار وتأمين، تراخيص، مخزون أولي، تسويق إطلاق، مركبات…) بالكمية وسعر الوحدة بالريال. صمّم الإعداد الأساسي ليستهلك نحو 80% إلى 90% من ${nf(K)} ريال شاملاً ${RULES.RUNWAY_MONTHS} أشهر من المصاريف الثابتة، وضع scalable=true لما يزيد بزيادة الحجم (عدد الآلات، المخزون…).
-2. السعر الذي تجده في مصدر: اكتبه كما هو وضع رقم المصدر في src. السعر الذي لا تجده في أي مصدر: src فارغة، وأعطِ تقديراً متحفظاً (سيُعلَّم تلقائياً «يحتاج عرض سعر»). ممنوع نسب سعر لمصدر لا يذكره.
+2. حدّد vat لكل بند: excl إن كان السعر في المصدر «قبل الضريبة»، incl إن كان شاملها. سعر بيع unit.price اكتبه كصافي إيراد بعد خصم ضريبة القيمة المضافة. السعر الذي تجده في مصدر: اكتبه كما هو وضع رقم المصدر في src. السعر الذي لا تجده في أي مصدر: src فارغة، وأعطِ تقديراً متحفظاً (سيُعلَّم تلقائياً «يحتاج عرض سعر»). ممنوع نسب سعر لمصدر لا يذكره.
 3. المصاريف الشهرية الثابتة monthly: إيجار، رواتب، كهرباء ومياه، تسويق، صيانة، اشتراكات، أخرى. لا تضع المواد الخام هنا (تدخل في تكلفة الوحدة).
 4. الإيرادات: وحدة بيع واحدة (unit): السعر، تكلفتها المتغيرة (مواد خام وتغليف وعمولات وتوصيل)، وعدد الوحدات الشهرية في ثلاثة سيناريوهات (low متحفظ، base أساسي، high متفائل) مع demand_basis يوضح أساس الطلب. لا تتفاءل لجعل المشروع جذاباً.
 5. التراخيص permits والموردون suppliers والمنافسون competitors: فقط ما ورد اسمه في المصادر أعلاه، مع رقم المصدر. إن لم يرد شيء اترك المصفوفة فارغة.
@@ -315,7 +317,8 @@ export async function POST(req) {
         const ids = [...new Set([...(c.existence || []).map(s => s.i), ...(c.cost_ids || [])])].slice(0, 14);
         const subset = ids.map(i => pool.items.find(p => p.i === i)).filter(Boolean);
         const snippets = poolText(subset, 520);
-        const m = await callJSON(SYS, modelPrompt({ K, cand: c, city: useExtras ? city : null, snippets, targetNum: useExtras ? targetNum : 0 }), { maxTokens: 4800, temperature: 0.35, validate: (p) => Array.isArray(p.setup) && p.unit, offset: idx + 1, capMs: 26000 });
+        const priceLines = extractPriceLines(subset, { maxLines: 14 }).map(l => `[${l.i}] ${l.line}`).join("\n");
+        const m = await callJSON(SYS, modelPrompt({ K, cand: c, city: useExtras ? city : null, snippets, priceLines, targetNum: useExtras ? targetNum : 0 }), { maxTokens: 4800, temperature: 0.35, validate: (p) => Array.isArray(p.setup) && p.unit, offset: idx + 1, capMs: 26000 });
 
         const sectorKey = Object.keys(SECTOR_FINANCIALS).find(k => cleanStr(c.sector, 60).includes(k) || k.includes(cleanStr(c.sector, 60)));
         let marginCap = 0.45;
@@ -375,7 +378,7 @@ export async function POST(req) {
             timeline: arr(m.timeline).slice(0, 6).map(t => ({ phase: cleanStr(t.phase, 80), weeks: Math.max(1, Math.round(num(t.weeks, 2))), tasks: arr(t.tasks).map(x => cleanStr(x, 140)).slice(0, 4) })).filter(t => t.phase),
             budget: plan.budget,
             financials: plan.financials,
-            unit: { name: plan.operation.unit_name, price: plan.operation.price, var_cost: plan.operation.var_cost, demand_basis: plan.operation.demand_basis, price_basis_label: plan.operation.price_basis_label },
+            unit: { name: plan.operation.unit_name, price: plan.operation.price, var_cost: plan.operation.var_cost, demand_basis: plan.operation.demand_basis, price_basis: plan.operation.price_basis, price_sources: plan.operation.price_sources, price_basis_label: plan.operation.price_basis_label },
             market: { demand: cleanStr(m.market && m.market.demand, 360), targets: cleanStr(m.market && m.market.targets, 260), location_advice: cleanStr(m.market && m.market.location_advice, 260), size_note: resolveSources(m.market && m.market.size_src, pool.items).length ? cleanStr(m.market && m.market.size_note, 260) : "", competitors, competition_note: `شدة المنافسة المقدّرة ${num(c.competition_intensity, 3)} من 5` },
             suppliers, permits,
             risks: arr(m.risks).slice(0, 5).map(r => ({ risk: cleanStr(r.risk, 180), mitigation: cleanStr(r.mitigation, 220) })).filter(r => r.risk),
@@ -402,6 +405,33 @@ export async function POST(req) {
       return Response.json({ error: "حللنا الفرص لكن لم تجتز أي فرصة التحقق الكامل لهذا المبلغ. لم تُستهلك محاولتك، جرّب مبلغاً أو قطاعاً مختلفاً.", code: "NONE_PASSED", summary: { capital: K, analyzed: shortlist.length, passed: 0 }, rejected, quota }, { status: 200 });
     }
 
+    // ═══ 9) المصادر: تصنيف + أدلة أسعار مستقلة + فحص روابط + مراجع حكومية + حقيقة/توقع ═══
+    try {
+      if (remaining() > 14000) {
+        const targets = [];
+        top.slice(0, 3).forEach(o => o.details.budget.setup_items.filter(x => x.basis !== "verified" && x.cat === "equipment").sort((a, b) => b.amount - a.amount).slice(0, 2).forEach(x => targets.push({ item: x, name: x.name })));
+        const ev = await researchItemPrices(targets.map(t => ({ name: t.name, kind: "equipment" })), { searchOne, city: useExtras ? (city || "") : "", maxQueries: 6, isOver: () => remaining() < 9000 });
+        ev.forEach((e, i) => { const t = targets[i]; if (t && e.summary.n) t.item.price_evidence = { summary: e.summary, observations: e.observations.map(o => ({ value: o.value, url: o.url, title: o.title, excerpt: o.excerpt, reliability: o.reliability, kind: o.kind_label, retrieved: o.retrieved })), note: "أسعار وُجدت في نتائج بحث مستقل للمقارنة فقط؛ لم تُغيَّر أرقام الخطة بناءً عليها." }; });
+      }
+    } catch (e) { console.error("price evidence failed", e && e.message); }
+    let links = {};
+    try {
+      const urls = []; top.forEach(o => o.details.sources.forEach(s => urls.push(s.url)));
+      if (remaining() > 6000) links = await checkLinks(urls.slice(0, 30), { timeoutMs: 3000, concurrency: 8, isOver: () => remaining() < 2500 });
+    } catch (e) { console.error("link check failed", e && e.message); }
+    const hintOf = (u) => (u || []).some(x => /ترخيص/.test(x)) ? "E" : (u || []).some(x => /منافس/.test(x)) ? "F" : (u || []).some(x => /إيجار|ايجار|مستودع|محل/.test(x)) ? "C" : (u || []).some(x => /مخزون|مواد|خام/.test(x)) ? "D" : "B";
+    top.forEach(o => {
+      const d = o.details;
+      d.sources = d.sources.map(s => { const c = classifySource(s.url, hintOf(s.used_for)); const lk = links[s.url]; return { ...s, kind: c.kind, kind_label: c.kind_label, reliability: c.reliability, site_type: c.site_type, link_status: lk ? lk.status : null, link_label: lk ? LINK_LABEL[lk.status] : null, link_checked_at: lk ? lk.checked_at : null }; });
+      d.budget.setup_items.forEach(x => { x.fact_class = factClassOf(x.basis, x.sources, "B"); x.fact_label = FACT_CLASS[x.fact_class].label; });
+      d.budget.monthly_items.forEach(x => { x.fact_class = factClassOf(x.basis, x.sources, "B"); x.fact_label = FACT_CLASS[x.fact_class].label; });
+      d.unit.price_fact_class = factClassOf(d.unit.price_basis || "needs_quote", d.unit.price_sources || [], "B");
+      d.unit.demand_fact_class = "assumption"; d.unit.demand_fact_label = FACT_CLASS.assumption.label;
+      d.unit.price_fact_label = FACT_CLASS[d.unit.price_fact_class].label;
+      d.financials.fact_class = "forecast"; d.financials.fact_label = FACT_CLASS.forecast.label;
+      d.gov = { balady: matchBalady([o.name, o.sector, d.definition && d.definition.sells].filter(Boolean).join(" ")), balady_meta: BALADY_META, refs: GOV_SOURCES };
+    });
+
     const updatedAt = new Date().toISOString();
     const finalQuota = { ...quota, used: quota.used + 1, remaining: Math.max(0, quota.remaining - 1) };
     const notes = [];
@@ -412,7 +442,7 @@ export async function POST(req) {
     const payload = {
       capital: K, city: city || "", updated_at: updatedAt,
       summary: { capital: K, candidates_found: cands.length, analyzed: shortlist.length, passed: results.length, shown: top.length, rejected: rejected.length, searches: searchesDone + costSearches, sources: pool.items.length, live_research: true, engines: ss, updated_at: updatedAt },
-      opportunities: top, rejected: rejected.slice(0, 12), notes, quota: finalQuota, limits: { analyzable: L.analyzable, tier: quota.tier }
+      opportunities: top, rejected: rejected.slice(0, 12), notes, fact_legend: FACT_CLASS, quota: finalQuota, limits: { analyzable: L.analyzable, tier: quota.tier }
     };
 
     // حفظ تاريخ البحث (أفضل جهد: لا يمنع النتائج لو الجدول غير موجود)
@@ -420,6 +450,21 @@ export async function POST(req) {
       const { data: saved } = await db.from("suggestion_runs").insert({ user_id: user.id, capital: K, city: city || null, tier: quota.tier, names: top.map(o => o.name), payload: { summary: payload.summary, queries: pool.queries.map(q => q.query), opportunities: top.map(o => ({ name: o.name, score: o.score, usage_pct: o.usage_pct, sources: o.details.sources })) } }).select("id").maybeSingle();
       if (saved && saved.id) payload.run_id = saved.id;
     } catch (e) {}
+
+    // سجل المصادر في Supabase (أفضل جهد: لا يمنع النتائج لو الجدول غير موجود)
+    try {
+      if (payload.run_id) {
+        const rows = [];
+        top.forEach(o => {
+          const push = (s, item, value, certainty, note) => rows.push({ run_id: payload.run_id, user_id: user.id, opp_name: o.name, kind: s.kind || "B", source_name: String(s.title || "").slice(0, 200), url: s.url, site_type: s.site_type || null, collected_at: s.retrieved || updatedAt.slice(0, 10), item: String(item || "").slice(0, 200), value: value != null && Number.isFinite(Number(value)) ? Number(value) : null, unit: value != null ? "ريال" : null, city: city || null, certainty, reliability: s.reliability != null ? s.reliability : null, last_verified_at: s.link_checked_at || null, link_status: s.link_status || null, verification_notes: String(note || "").slice(0, 300) });
+          const meta = new Map(o.details.sources.map(s => [s.url, s]));
+          o.details.budget.setup_items.forEach(x => (x.sources || []).forEach(src => { const s = meta.get(src.url); if (s) push(s, x.name, x.quoted_price != null ? x.quoted_price : x.unit_price, x.basis === "verified" ? "confirmed" : "estimated", `${x.basis_label}${x.vat_added ? "؛ أُضيفت ضريبة 15%" : ""}`); }));
+          o.details.budget.monthly_items.forEach(x => (x.sources || []).forEach(src => { const s = meta.get(src.url); if (s) push(s, x.name, x.amount, x.basis === "verified" ? "confirmed" : "estimated", x.basis_label); }));
+          o.details.sources.filter(s => !rows.some(r => r.run_id === payload.run_id && r.opp_name === o.name && r.url === s.url)).forEach(s => push(s, (s.used_for || []).join("، "), null, "estimated", "مصدر معلومة غير سعرية"));
+        });
+        if (rows.length) await db.from("source_records").insert(rows.slice(0, 300));
+      }
+    } catch (e) { console.error("source_records insert failed", e && e.message); }
 
     finished = true;
     return Response.json(payload);
