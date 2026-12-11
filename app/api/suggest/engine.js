@@ -20,7 +20,15 @@ export const RULES = {
   MAX_PAYBACK_MONTHS: 60,
   MAX_BASE_MARGIN: 0.65,  // فوقه الافتراض غير معقول → يُستبعد
   MIN_SOURCED_SHARE: 0.30,// أقل حصة من الميزانية مدعومة بمصدر
-  MIN_SCORE: 45
+  MIN_SCORE: 45,
+  VAT: 0.15,              // ضريبة القيمة المضافة تُضاف على الأسعار المعلنة «قبل الضريبة»
+  HORIZON_MONTHS: 60,     // أفق محاكاة التدفق النقدي (يطابق حد الاسترداد)
+  // افتراضات السيناريوهات (ثابتة ومعلنة، لا يغيّرها الموديل)
+  SCEN: {
+    conservative: { units_cap: 0.75, var_mult: 1.08, fixed_mult: 1.05, label: "المبيعات لا تزيد عن 75% من الأساسي، وتكلفة الوحدة +8%، والمصاريف الثابتة +5%" },
+    base:         { units_cap: 1,    var_mult: 1,    fixed_mult: 1,    label: "الطلب المقدَّر من الموديل كما ورد في مصادره، بدون تعديل" },
+    optimistic:   { units_floor: 1.1, units_cap: 1.35, var_mult: 0.98, fixed_mult: 1, label: "المبيعات بين 110% و135% من الأساسي، وتكلفة الوحدة −2%" }
+  }
 };
 
 const AR_DIGITS = { "٠":"0","١":"1","٢":"2","٣":"3","٤":"4","٥":"5","٦":"6","٧":"7","٨":"8","٩":"9","۰":"0","۱":"1","۲":"2","۳":"3","۴":"4","۵":"5","۶":"6","۷":"7","۸":"8","۹":"9" };
@@ -80,13 +88,49 @@ export const BASIS_LABEL = {
 };
 const BASIS_WEIGHT = { verified: 1, sourced: 0.65, needs_quote: 0.25 };
 
-// تصنيف السعر لا يعتمد على ما يدّعيه الموديل: نتحقق من النص بأنفسنا
-export function gradePrice(amountCandidates, srcIdx, pool) {
+// كلمات عامة لا تكفي لإثبات أن السعر يخص هذا البند بالذات
+export const GENERIC = new Set(["سعر","اسعار","أسعار","معدات","معدة","جهاز","اجهزة","أجهزة","ماكينة","آلة","الة","مولد","مولدات","كهرباء","شراء","تجهيز","ريال","سعودي","للبيع","جديد","مع","من","في","على","عدد","وحدة","قطعة","the","and","for","with"]);
+export function nameTokens(name) {
+  return [...new Set(toLatinDigits(name || "").toLowerCase().split(/[^\p{L}\p{N}.]+/u).filter(t => t.length >= 2 && !GENERIC.has(t)))];
+}
+// هل يذكر هذا النص اسم البند فعلاً؟ الأرقام/الموديلات في الاسم (مثل 15 أو LC13000) شرط إلزامي بحدود الكلمة،
+// وباقي الكلمات يجب أن يطابق منها ~60% (حداً أدنى 2 إن كان في الاسم كلمتان فأكثر)
+export function matchesName(seg, toks) {
+  if (!toks.length) return true;
+  const low = seg.toLowerCase();
+  const has = (t) => /\d/.test(t) ? new RegExp("(?<![\\d.])" + t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "(?![\\d])").test(low) : low.includes(t);
+  const digitToks = toks.filter(t => /\d/.test(t));
+  if (digitToks.some(t => !has(t))) return false;
+  const need = toks.length <= 1 ? 1 : Math.max(2, Math.ceil(toks.length * 0.6));
+  return toks.filter(has).length >= need;
+}
+// هل الرقم مكتوب في نفس السطر/الفقرة التي تذكر البند؟ يمنع تحقق وهمي حين يصادف الرقم بنداً آخر في الصفحة
+export function numberNearName(n, text, name, win = 120) {
+  const toks = nameTokens(name);
+  if (!toks.length) return numberInText(n, text);
+  const v = Math.round(Number(n)); if (!Number.isFinite(v) || v <= 0) return false;
+  const clean = toLatinDigits(text).replace(/[,٬،]/g, "").toLowerCase();
+  const re = new RegExp("(?<![\\d.])" + String(v) + "(?![\\d])", "g");
+  for (const line of clean.split(/\n+/)) {
+    let m; re.lastIndex = 0;
+    while ((m = re.exec(line))) {
+      const seg = line.length <= 320 ? line : line.slice(Math.max(0, m.index - win), m.index + String(v).length + win);
+      if (matchesName(seg, toks)) return true;
+    }
+  }
+  return false;
+}
+const STALE_DAYS = 548;   // 18 شهراً
+// تصنيف السعر لا يعتمد على ما يدّعيه الموديل: نتحقق من النص بأنفسنا (الرقم + قربه من اسم البند + حداثة المصدر)
+export function gradePrice(amountCandidates, srcIdx, pool, name) {
   const sources = resolveSources(srcIdx, pool);
   if (!sources.length) return { basis: "needs_quote", sources: [] };
-  const texts = sources.map(s => (pool.find(p => p.i === s.i) || {}).text || "").join(" \n ");
-  const hit = amountCandidates.some(a => numberInText(a, texts));
-  return { basis: hit ? "verified" : "sourced", sources };
+  const now = Date.now();
+  const rows = sources.map(s => { const p = pool.find(x => x.i === s.i) || {}; return { text: p.text || "", published: p.published || null }; });
+  const hit = rows.some(r => amountCandidates.some(a => numberNearName(a, r.text, name)));
+  const anyFresh = rows.some(r => !r.published || (now - new Date(r.published).getTime()) / 86400000 <= STALE_DAYS);
+  const stale = hit && !anyFresh;
+  return { basis: hit && !stale ? "verified" : "sourced", sources, stale };
 }
 
 const SETUP_CATS = { equipment: "المعدات والأجهزة", fitout: "التجهيز والأثاث والديكور", rent_deposit: "الإيجار والتأمين", licenses: "التراخيص والرسوم", inventory: "المخزون الأولي", marketing: "التسويق والإطلاق", staff_setup: "التوظيف والتدريب", vehicles: "المركبات والأصول", digital: "المنصات والأنظمة", other: "أخرى" };
@@ -149,7 +193,9 @@ export function sanitizeModel(m, diag) {
 function composeAt(model, K, f) {
   const setupItems = model.setup.map(it => {
     const qty = it.scalable ? Math.max(1, Math.round(it.qty * f)) : it.qty;
-    return { ...it, qty, amount: qty * it.unit_price };
+    // سعر «قبل الضريبة» يُضاف عليه 15%؛ «شامل» أو غير معروف يُؤخذ كما هو
+    const eff = it.vat === "excl" ? it.unit_price * (1 + RULES.VAT) : it.unit_price;
+    return { ...it, qty, unit_price: eff, quoted_price: it.unit_price, amount: Math.round(qty * eff) };
   });
   const monthlyItems = model.monthly.map(it => ({ ...it, amount: it.scalable ? niceRound(it.amount * f) : it.amount }));
   const setupTotal = setupItems.reduce((s, x) => s + x.amount, 0);
@@ -185,46 +231,68 @@ const RAMP = {
 };
 export const SCENARIO_LABEL = { conservative: "متحفظ", base: "أساسي", optimistic: "متفائل" };
 
-export function computeScenarios(model, comp) {
+export function scenarioInputs(model, comp) {
   const u = model.unit;
   const scaleUnits = Math.pow(comp.f, u.elasticity);
-  const perUnit = u.price - u.var_cost;
+  const baseUnits = Math.max(1, Math.round(u.units.base * scaleUnits));
+  const raw = { conservative: u.units.low, base: u.units.base, optimistic: u.units.high };
   const out = {};
-  [["conservative", u.units.low], ["base", u.units.base], ["optimistic", u.units.high]].forEach(([k, raw]) => {
-    const units = Math.max(1, Math.round(raw * scaleUnits));
-    const revenue = units * u.price;
-    const variable = units * u.var_cost;
+  Object.keys(RULES.SCEN).forEach(k => {
+    const r = RULES.SCEN[k];
+    let units = Math.max(1, Math.round(raw[k] * scaleUnits));
+    if (k === "conservative") units = Math.min(units, Math.max(1, Math.round(baseUnits * r.units_cap)));
+    if (k === "optimistic") units = Math.min(Math.max(units, Math.round(baseUnits * r.units_floor)), Math.round(baseUnits * r.units_cap));
+    out[k] = { units, price: u.price, var_cost: u.var_cost * r.var_mult, fixed: comp.monthlyFixed * r.fixed_mult, assumption: r.label };
+  });
+  return out;
+}
+
+export function computeScenarios(model, comp) {
+  const inp = scenarioInputs(model, comp);
+  const out = {};
+  Object.keys(inp).forEach(k => {
+    const i = inp[k];
+    const revenue = i.units * i.price;
+    const variable = i.units * i.var_cost;
     const gross = revenue - variable;
-    const net = gross - comp.monthlyFixed;
+    const net = gross - i.fixed;
     out[k] = {
-      units, revenue: round(revenue), variable_costs: round(variable), gross_profit: round(gross),
-      fixed_costs: round(comp.monthlyFixed), net_operating_profit: round(net),
+      units: i.units, revenue: round(revenue), variable_costs: round(variable), gross_profit: round(gross),
+      fixed_costs: round(i.fixed), net_operating_profit: round(net),
       net_margin: revenue > 0 ? Number((net / revenue).toFixed(3)) : 0,
-      gross_margin: revenue > 0 ? Number((gross / revenue).toFixed(3)) : 0
+      gross_margin: revenue > 0 ? Number((gross / revenue).toFixed(3)) : 0,
+      assumption: i.assumption
     };
   });
+  const u = model.unit;
+  const perUnit = u.price - u.var_cost;   // نقطة التعادل على التكاليف الأساسية (السيناريو الأساسي)
   const bepUnits = perUnit > 0 ? Math.ceil(comp.monthlyFixed / perUnit) : Infinity;
   return { scenarios: out, per_unit_margin: perUnit, breakeven_units: bepUnits, breakeven_revenue: Number.isFinite(bepUnits) ? round(bepUnits * u.price) : null };
 }
 
+// المخزون الأولي مدفوع مسبقاً من تكلفة الوحدة: يُسترد نقداً عند البيع ولا يُحتسب مرتين
 export function cashFlow(model, comp, scen, K) {
-  const u = model.unit;
-  const perUnit = u.price - u.var_cost;
+  const inp = scenarioInputs(model, comp);
+  const inventory = comp.setupItems.filter(x => x.cat === "inventory").reduce((a, x) => a + x.amount, 0);
+  const investment = comp.setupTotal - inventory;   // ما يجب استرداده من الأرباح (دون المخزون)
   const res = {};
-  Object.keys(scen).forEach(k => {
-    const s = scen[k];
-    let cash = K - comp.setupTotal; // السيولة المتبقية بعد التأسيس (رأس المال العامل + الاحتياطي + غير المخصص)
-    let cum = 0, payback = null, minCash = cash, minMonth = 0;
+  Object.keys(inp).forEach(k => {
+    const i = inp[k];
+    const perUnit = i.price - i.var_cost;
+    let cash = K - comp.setupTotal;
+    let cum = 0, payback = null, minCash = cash, minMonth = 0, invLeft = inventory;
     const series = [];
-    for (let m = 1; m <= 36; m++) {
+    for (let m = 1; m <= RULES.HORIZON_MONTHS; m++) {
       const ramp = RAMP[k][m - 1] != null ? RAMP[k][m - 1] : 1;
-      const net = s.units * ramp * perUnit - comp.monthlyFixed;
-      cash += net; cum += net;
+      const net = i.units * ramp * perUnit - i.fixed;         // الربح التشغيلي (تكلفة الوحدة محسوبة كاملة)
+      const fromStock = Math.min(invLeft, i.units * ramp * i.var_cost); // جزء التكلفة المدفوع سابقاً من المخزون الأولي
+      invLeft -= fromStock;
+      cash += net + fromStock; cum += net;
       if (cash < minCash) { minCash = cash; minMonth = m; }
-      if (payback === null && cum >= comp.setupTotal) payback = m;
+      if (payback === null && cum >= investment) payback = m;
       if (m <= 24) series.push({ m, cash: round(cash), cum_profit: round(cum) });
     }
-    res[k] = { payback_months: payback, min_cash: round(minCash), min_cash_month: minMonth, series, survives: minCash >= 0 };
+    res[k] = { payback_months: payback, min_cash: round(minCash), min_cash_month: minMonth, series, survives: minCash >= 0, reserve_breached: minCash < comp.reserve, investment_to_recover: round(investment) };
   });
   return res;
 }
@@ -244,8 +312,9 @@ export function validatePlan(plan, K, ctx = {}) {
   const cap = ctx.marginCap || 0.45;
   if (base.net_margin > cap) warnings.push(`هامش الربح الصافي المفترض (${Math.round(base.net_margin * 100)}%) أعلى من متوسط هذا النوع من الأنشطة، يحتاج مراجعة`);
   const pb = plan.financials.cashflow.base.payback_months;
-  if (pb === null || pb > RULES.MAX_PAYBACK_MONTHS) problems.push("مدة استرداد رأس المال أطول من 5 سنوات");
+  if (pb === null || pb > RULES.MAX_PAYBACK_MONTHS) problems.push("مدة استرداد الاستثمار أطول من 5 سنوات");
   if (plan.verification.sourced_share < RULES.MIN_SOURCED_SHARE) warnings.push("معظم الأسعار تحتاج عرض سعر فعلي (المدعوم بمصدر " + Math.round(plan.verification.sourced_share * 100) + "% فقط من الميزانية). تأكد منها قبل أي التزام.");
+  if (plan.financials.cashflow.conservative.survives && plan.financials.cashflow.conservative.reserve_breached) warnings.push("في السيناريو المتحفظ يُستهلك جزء من احتياطي الطوارئ");
   if (!plan.financials.cashflow.conservative.survives) warnings.push("في السيناريو المتحفظ قد تنفد السيولة في بداية التشغيل: ابدأ بأقل نفقات ثابتة");
   if (plan.budget.usage < RULES.MIN_USE) warnings.push(`الفرصة الموثقة تستوعب ${Math.round(plan.budget.usage * 100)}% فقط من رأس المال؛ لم نضف مصروفات لإكمال المبلغ`);
   return { ok: problems.length === 0, problems, warnings };
@@ -300,14 +369,14 @@ export function buildPlan(rawModel, K, pool, ctx = {}) {
 
   // تصنيف الأسعار بالتحقق الفعلي من نص المصدر
   const setup_items = comp.setupItems.map(it => {
-    const g = gradePrice([it.unit_price, it.amount], it.src, pool);
-    return { cat: it.cat, cat_label: CAT_LABEL[it.cat], name: it.name, qty: it.qty, unit_price: round(it.unit_price), amount: round(it.amount), vat: it.vat, basis: g.basis, basis_label: BASIS_LABEL[g.basis], sources: g.sources, note: it.note };
+    const g = gradePrice([it.quoted_price, it.unit_price, it.amount], it.src, pool, it.name);
+    return { cat: it.cat, cat_label: CAT_LABEL[it.cat], name: it.name, qty: it.qty, quoted_price: round(it.quoted_price), vat_added: it.vat === "excl", unit_price: round(it.unit_price), amount: round(it.amount), vat: it.vat, basis: g.basis, basis_label: BASIS_LABEL[g.basis], sources: g.sources, note: it.note };
   });
   const monthly_items = comp.monthlyItems.map(it => {
-    const g = gradePrice([it.amount], it.src, pool);
+    const g = gradePrice([it.amount], it.src, pool, it.name);
     return { cat: it.cat, name: it.name, amount: round(it.amount), basis: g.basis, basis_label: BASIS_LABEL[g.basis], sources: g.sources, note: it.note };
   });
-  const priceGrade = gradePrice([model.unit.price], model.unit.price_src, pool);
+  const priceGrade = gradePrice([model.unit.price], model.unit.price_src, pool, model.unit.product || model.unit.unit_name);
 
   const setup_total = setup_items.reduce((s, x) => s + x.amount, 0);
   const working_capital = comp.workingCapital;
@@ -343,8 +412,9 @@ export function buildPlan(rawModel, K, pool, ctx = {}) {
       formulas: [
         "الربح التشغيلي الشهري = (عدد الوحدات × سعر الوحدة) − (عدد الوحدات × تكلفة الوحدة المتغيرة) − المصاريف الثابتة الشهرية",
         "نقطة التعادل (وحدات) = المصاريف الثابتة الشهرية ÷ (سعر الوحدة − تكلفة الوحدة المتغيرة)",
-        "الاسترداد = أول شهر يبلغ فيه مجموع الأرباح التشغيلية التراكمية تكلفة التأسيس، مع احتساب فترة نمو تدريجي في الأشهر الأولى",
+        "الاسترداد = أول شهر يبلغ فيه مجموع الأرباح التشغيلية التراكمية تكلفة التأسيس (دون المخزون الأولي لأنه يُسترد بالبيع)، مع نمو تدريجي في الأشهر الأولى",
         `رأس المال العامل = ${RULES.RUNWAY_MONTHS} أشهر من المصاريف الثابتة، والاحتياطي = ${Math.round(RULES.RESERVE_PCT * 100)}% من رأس المال`,
+        "الأسعار المعلنة «قبل الضريبة» أُضيفت عليها ضريبة القيمة المضافة 15% في الميزانية، وأسعار البيع تُعامل كصافي إيراد بعد الضريبة",
         "الربح المعروض تشغيلي قبل راتب المالك وقبل الزكاة والضريبة"
       ]
     },
