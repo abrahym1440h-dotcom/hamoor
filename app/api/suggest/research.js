@@ -49,7 +49,7 @@ async function tavily(query, ms) {
     }));
     if (!res.ok) { console.error("Tavily", res.status); return null; }
     const data = await res.json();
-    return (data.results || []).map(r => ({ title: String(r.title || "").slice(0, 120), url: r.url || "", text: String(r.content || "").slice(0, 700), engine: "tavily" }));
+    return (data.results || []).map(r => ({ title: String(r.title || "").slice(0, 120), url: r.url || "", text: String(r.content || "").slice(0, 700), published: r.published_date || null, engine: "tavily" }));
   } catch (e) { console.error("Tavily exc", e.message); return null; }
   finally { clearTimeout(t); }
 }
@@ -101,7 +101,7 @@ export function makePool() {
         if (!r.url || !/^https?:\/\//i.test(r.url) || !r.text) return;
         let key = r.url.replace(/#.*$/, "").replace(/\/$/, "");
         if (byUrl.has(key)) { ids.push(byUrl.get(key).i); return; }
-        const it = { i: items.length + 1, title: r.title || key, url: r.url, text: r.text, retrieved: today, query, engine: r.engine };
+        const it = { i: items.length + 1, title: r.title || key, url: r.url, text: r.text, retrieved: today, published: r.published || null, query, engine: r.engine };
         items.push(it); byUrl.set(key, it); ids.push(it.i);
       });
       queries.push({ query, ids });
