@@ -1,9 +1,10 @@
 import { createClient } from "@supabase/supabase-js";
 import { SECTOR_FINANCIALS, getCityBrief } from "../data.js";
-import { RULES, buildPlan, pickDiverse, fitLabel, resolveSources, num, niceRound } from "./engine.js";
+import { RULES, buildPlan, resolveSources, num, niceRound } from "./engine.js";
 import { searchOne, searchStatus, makePool, poolText, makeLLM } from "./research.js";
 import { extractPriceLines, classifySource, factClassOf, FACT_CLASS, checkLinks, LINK_LABEL, matchBalady, GOV_SOURCES, BALADY_META } from "./sources.js";
 import { researchItemPrices } from "./prices.js";
+import { ORIGINS, READINESS, REVENUE_LABEL, discoveryQueries, normalizeCandidate, admitCandidate, diversifyCandidates, finalReadiness, splitScores, rankScore, pickFinal, whyRecommended, auditReport, isGeneric } from "./discovery.js";
 
 export const runtime = "nodejs";
 export const maxDuration = 60;
@@ -23,7 +24,7 @@ export const maxDuration = 60;
 
 const LIMITS = {
   free:    { runs: 1, results: 3, candidates: 4, analyzable: false },
-  premium: { runs: 7, results: 6, candidates: 6, analyzable: true }
+  premium: { runs: 7, results: 7, candidates: 8, analyzable: true }
 };
 const MIN_CAPITAL = 10000;
 
@@ -104,7 +105,7 @@ async function refundRun(db, uid, tier) {
 // ───────────────────────── البرومبتات ─────────────────────────
 const SYS = `أنت محلل فرص استثمارية في السوق السعودي. وظيفتك استخراج الحقائق من نتائج البحث المرفقة وتنظيمها، لا التأليف. قواعد غير قابلة للتجاوز: لا تخترع مشروعاً أو سعراً أو مورداً أو رابطاً أو إحصاءة. أي معلومة لا يدعمها مصدر مرقّم من النتائج المرفقة اتركها فارغة أو علّمها «يحتاج عرض سعر». لا تضمن أرباحاً. ترجع JSON صحيحاً فقط بدون أي نص خارجه.`;
 
-function discoveryPrompt({ K, city, sector, operator, premises, targetNum, avoid, band, angles, pool, maxCand }) {
+function discoveryPrompt({ K, city, sector, operator, premises, targetNum, avoid, band, pool, maxCand }) {
   const opHint = operator === "self" ? "سيديره صاحبه بنفسه (فريق صغير جداً)." : operator === "staff" ? "سيعتمد على موظفين ومدير." : "";
   const premHint = premises === "own" ? "يملك موقعاً جاهزاً." : premises === "rent" ? "سيستأجر موقعاً." : premises === "online" ? "بدون موقع مادي (أونلاين أو متنقل)." : "";
   return `رأس المال المتاح: ${nf(K)} ريال سعودي.
@@ -113,23 +114,31 @@ ${city ? `المدينة: ${city}` : "المدينة: غير محددة (حدّ�
 ${sector ? `القطاع المفضّل: ${sector}` : ""}
 ${opHint} ${premHint}
 ${targetNum > 0 ? `الربح الشهري المطلوب: ${nf(targetNum)} ريال (لا تَعِد به إن لم تدعمه الأرقام).` : ""}
-${avoid.length ? `مشاريع ظهرت له سابقاً (لا تكررها ولا تكرر ما يشبهها): ${avoid.slice(0, 12).join("، ")}` : ""}
+${avoid.length ? `ظهرت له سابقاً (لا تكررها ولا ما يشبهها): ${avoid.slice(0, 12).join("، ")}` : ""}
 
-زوايا بحث لتنويع النتائج (استفد منها دون التقيد بها): ${angles.join(" | ")}
+نتائج البحث الحي (مرقّمة) — فيها ثلاثة أنواع: تجارب وشركات عالمية، حاجات غير مغطاة في السعودية، ونماذج محلية قائمة:
+${poolText(pool.items, 420)}
 
-نتائج البحث الحي (مرقّمة):
-${poolText(pool.items, 480)}
+المطلوب: اكتشف حتى ${maxCand} فرصة متنوعة فعلاً، لا مجرد «مشاريع لرأس مال ${nf(K)}». ابحث في ثلاث اتجاهات واجمعها:
+(أ) نماذج أعمال متخصصة وأقل شهرة في أي قطاع.
+(ب) تجارب عالمية (شركات/نماذج ناجحة) لم تنتشر في السعودية وتصلح للتكييف.
+(ج) فجوات في السوق السعودي: حاجة غير مُلبّاة، استيراد يمكن توطينه، خدمة B2B ناقصة، عملية تقليدية يمكن تحديثها.
 
-المطلوب: استخرج حتى ${maxCand} فرصة مشاريع محددة قابلة للتنفيذ في السعودية برأس مال ${nf(K)} ريال.
-- كل فرصة مشروع محدد (نموذج تشغيل + حجم + منتج/خدمة)، لا اسم قطاع.
-- يجب أن يثبت مصدر مرقّم على الأقل أن هذا النموذج (أو نشاطاً مطابقاً له) موجود ويعمل في السعودية أو مسموح فيها: ضعه في existence_src. بلا دليل = لا تدرجها.
-- التنويع: أنواع مختلفة جذرياً (model_type مختلف قدر الإمكان)، ولا تكرر نفس المشروع بأسماء مختلفة.
-- الحجم يناسب رأس المال: تقدير تكلفة التأسيس والتشغيل الأولي يقارب 70% إلى 100% من ${nf(K)} (أو مشروع قابل للتحجيم بوحدات مثل عدد المعدات).
-- مشروعة نظاماً وشرعاً (لا كحول ولا قمار ولا ربا).
-- cost_queries: استعلامان بحث (عربي أو إنجليزي) أولهما عن أسعار أهم المعدات/المواد/الإيجار لهذا المشروع في السعودية بالريال، والثاني عن التراخيص والاشتراطات والجهات (منشآت، وزارة التجارة، بلدي…).
+قواعد صارمة:
+- ممنوع الأفكار العامة المكررة (مقهى، مطعم، مغسلة، متجر إلكتروني، خدمات منزلية عامة) إلا بتخصص دقيق ومبرر مكتوب في traditional_justification.
+- كل فرصة لها عميل يدفع محدد وآلية إيراد واضحة (revenue_model) ومشكلة (problem) وتفسير صريح للابتكار (innovation): أين الجديد وما القيمة ولماذا يدفع العميل.
+- أي شركة/نموذج عالمي تذكره في reference.company يجب أن يرد اسمه في نص مصدر مرقّم تضعه في reference.src (وإلا سيُحذف الاسم). لا تذكر أرقام نجاح أو إيرادات لشركة دون مصدر.
+- الفجوة لا تثبت بغياب نتائج البحث: ضع في evidence_src مصدراً يُظهر الحاجة أو وجود النموذج في الخارج. إن لم يوجد مصدر فاجعل readiness_claim = experimental.
+- existence_src: مصدر يثبت أن النموذج موجود فعلاً في السعودية (إن وُجد).
+- readiness_claim: proven (قائم ويعمل في السعودية)، promising (دليل خارجي أو حاجة موثقة)، experimental (فكرة جديدة/فرضية). لا تخلط بينها.
+- competition.status: direct (منافس مسمّى في مصدر)، indirect، none_found (لم يظهر في البحث؛ لا يعني غياب المنافسة)، unknown. examples: أسماء وردت في المصادر فقط.
+- license.difficulty: simple|medium|high|specialist|unclear، مع activity والجهة، وفرّق بين verified_reqs (ورد في مصدر) وunverified_reqs (يحتاج تحققاً). لا تجزم بإمكانية الترخيص دون دليل.
+- الحجم يناسب رأس المال كعامل اكتشاف: ما يصلح لـ ${nf(K)} فعلاً (قد يستخدم جزءاً منه ويتوسع تدريجياً، أو بلا موقع). لا تضخّم المشروع لاستهلاك كل المبلغ.
+- تنوّع حقيقي في القطاع والعميل وطريقة الإيراد (revenue_kind) ولا تكرر النموذج بأسماء مختلفة. مشروع شرعي ونظامي.
+- cost_queries: استعلامان بحث: أسعار أهم المعدات/المواد/الإيجار بالريال، ثم التراخيص والجهات.
 
 أرجع JSON بهذا الشكل فقط:
-{"candidates":[{"name":"","model_type":"production|service|commerce|equipment|digital|rental|franchise|acquisition|b2b|agri|recycling|hospitality|food|maintenance|logistics|home","sector":"","summary":"جملتان","buyers":"من يشتري","how_it_works":"كيف يعمل يومياً","cities":["..."],"existence_src":[1],"why_worth":"","main_challenge":"","demand_strength":1,"competition_intensity":1,"operator_fit":"self|staff|both","cost_queries":["",""]}]}`;
+{"candidates":[{"name":"","origin":"global|saudi_gap|local_innovation|proven_local","model_type":"production|service|commerce|equipment|digital|rental|franchise|acquisition|b2b|agri|recycling|hospitality|food|maintenance|logistics|home","sector":"","summary":"جملتان","problem":"","customer":"من يدفع","revenue_model":"","revenue_kind":"sale|subscription|rental|service_fee|contract|commission|usage","innovation":"","reference":{"company":"","country":"","model_note":"","src":[1]},"saudi_adaptation":"","readiness_claim":"proven|promising|experimental","evidence_src":[1],"existence_src":[1],"competition":{"status":"direct|indirect|none_found|unknown","examples":[""],"src":[1],"note":""},"license":{"activity":"","authority":"","difficulty":"simple|medium|high|specialist|unclear","verified_reqs":[""],"unverified_reqs":[""]},"traditional_justification":"","premises_need":"none|small|full","how_it_works":"","cities":["..."],"why_worth":"","main_challenge":"","demand_strength":1,"competition_intensity":1,"operator_fit":"self|staff|both","cost_queries":["",""]}]}`;
 }
 
 function modelPrompt({ K, cand, city, snippets, targetNum, priceLines = "" }) {
@@ -138,13 +147,13 @@ function modelPrompt({ K, cand, city, snippets, targetNum, priceLines = "" }) {
 ${cand.summary}
 كيف تعمل: ${cand.how_it_works || ""}
 العملاء: ${cand.buyers || ""}
-${targetNum > 0 ? `الربح الشهري المطلوب: ${nf(targetNum)} ريال.` : ""}
+${cand.problem ? `المشكلة: ${cand.problem}\n` : ""}${cand.revenue_model ? `آلية الإيراد: ${cand.revenue_model}\n` : ""}${cand.saudi_adaptation ? `التكييف للسعودية: ${cand.saudi_adaptation}\n` : ""}${targetNum > 0 ? `الربح الشهري المطلوب: ${nf(targetNum)} ريال.` : ""}
 
 مصادر البحث المتاحة لك فقط (مرقّمة):
 ${snippets}
 ${priceLines ? `\nسطور أسعار استُخرجت آلياً من المصادر أعلاه (للاستدلال؛ استخدم الرقم فقط إن كان السطر يخص البند نفسه):\n${priceLines}\n` : ""}
 ابنِ المدخلات المالية لهذا المشروع كما سيُنفّذ فعلاً. قواعد صارمة:
-1. التأسيس: setup بنود حقيقية (معدات، تجهيز، إيجار وتأمين، تراخيص، مخزون أولي، تسويق إطلاق، مركبات…) بالكمية وسعر الوحدة بالريال. صمّم الإعداد الأساسي ليستهلك نحو 80% إلى 90% من ${nf(K)} ريال شاملاً ${RULES.RUNWAY_MONTHS} أشهر من المصاريف الثابتة، وضع scalable=true لما يزيد بزيادة الحجم (عدد الآلات، المخزون…).
+1. التأسيس: setup بنود حقيقية (معدات، تجهيز، إيجار وتأمين، تراخيص، مخزون أولي، تسويق إطلاق، مركبات…) بالكمية وسعر الوحدة بالريال. صمّم الإعداد الأساسي بحجم يناسب هذا المشروع فعلاً وفي حدود ${nf(K)} ريال شاملاً ${RULES.RUNWAY_MONTHS} أشهر من المصاريف الثابتة؛ لا تضخّمه لاستهلاك كل المبلغ، ويجوز أن يبدأ صغيراً ويتوسع تدريجياً. ضع scalable=true لما يزيد بزيادة الحجم (عدد الآلات، المخزون…).
 2. حدّد vat لكل بند: excl إن كان السعر في المصدر «قبل الضريبة»، incl إن كان شاملها. سعر بيع unit.price اكتبه كصافي إيراد بعد خصم ضريبة القيمة المضافة. السعر الذي تجده في مصدر: اكتبه كما هو وضع رقم المصدر في src. السعر الذي لا تجده في أي مصدر: src فارغة، وأعطِ تقديراً متحفظاً (سيُعلَّم تلقائياً «يحتاج عرض سعر»). ممنوع نسب سعر لمصدر لا يذكره.
 3. المصاريف الشهرية الثابتة monthly: إيجار، رواتب، كهرباء ومياه، تسويق، صيانة، اشتراكات، أخرى. لا تضع المواد الخام هنا (تدخل في تكلفة الوحدة).
 4. الإيرادات: وحدة بيع واحدة (unit): السعر، تكلفتها المتغيرة (مواد خام وتغليف وعمولات وتوصيل)، وعدد الوحدات الشهرية في ثلاثة سيناريوهات (low متحفظ، base أساسي، high متفائل) مع demand_basis يوضح أساس الطلب. لا تتفاءل لجعل المشروع جذاباً.
@@ -237,15 +246,7 @@ export async function POST(req) {
     avoid = [...new Set(avoid)].slice(0, 16);
 
     // ═══ 2) Opportunity Discovery + 3) Market Research ═══
-    const angles = pickAngles(3, (Date.now() / 60000) | 0);
-    const secTxt = filterSector ? ` ${filterSector}` : "";
-    const cityTxt = useExtras && city ? ` ${city}` : " السعودية";
-    const dq = [
-      { q: `مشاريع مربحة${secTxt}${cityTxt} رأس مال ${nf(K)} ريال تكلفة التأسيس والمعدات`, engine: "both" },
-      { q: `${angles[0]} مشروع في السعودية تكلفة تأسيس معدات أسعار`, engine: "any" },
-      { q: `${angles[1]} Saudi Arabia small business startup cost equipment price SAR`, engine: "any" }
-    ];
-    if (quota.tier === "premium") dq.push({ q: `${angles[2]} فرصة استثمارية السعودية ${nf(K)} ريال`, engine: "any" });
+    const dq = discoveryQueries({ K, sector: filterSector, city: useExtras ? city : null, premium: quota.tier === "premium", seed: (Date.now() / 60000) | 0 });
     const dres = await Promise.all(dq.map(d => searchOne(d.q, { engine: d.engine, ms: 9000 })));
     dres.forEach((r, i) => pool.add(r.results, dq[i].q));
     const searchesDone = dres.filter(r => !r.failed).length;
@@ -254,10 +255,10 @@ export async function POST(req) {
       return Response.json({ error: "تعذّر الوصول إلى نتائج بحث كافية الآن. لم تُستهلك محاولتك، أعد المحاولة بعد قليل.", code: "SEARCH_EMPTY", quota }, { status: 502 });
     }
 
-    const discoveryPool = { items: pool.items.slice(0, 22) };
+    const discoveryPool = { items: pool.items.slice(0, 30) };
     let cands = [];
     try {
-      const out = await callJSON(SYS, discoveryPrompt({ K, city: useExtras ? city : null, sector: filterSector, operator: useExtras ? operator : null, premises: useExtras ? premises : null, targetNum: useExtras ? targetNum : 0, avoid, band, angles, pool: discoveryPool, maxCand: L.candidates + 3 }), { maxTokens: 5500, temperature: 0.55, validate: (p) => Array.isArray(p.candidates) && p.candidates.length > 0, capMs: 24000 });
+      const out = await callJSON(SYS, discoveryPrompt({ K, city: useExtras ? city : null, sector: filterSector, operator: useExtras ? operator : null, premises: useExtras ? premises : null, targetNum: useExtras ? targetNum : 0, avoid, band, pool: discoveryPool, maxCand: L.candidates + 3 }), { maxTokens: 7500, temperature: 0.6, validate: (p) => Array.isArray(p.candidates) && p.candidates.length > 0, capMs: 24000 });
       cands = arr(out.candidates);
     } catch (e) {
       console.error("discovery failed", e.message);
@@ -265,30 +266,28 @@ export async function POST(req) {
       return Response.json({ error: "تعذّر تحليل نتائج البحث الآن. لم تُستهلك محاولتك، أعد المحاولة.", code: "AI_FAIL", quota }, { status: 502 });
     }
 
-    // نقبل فقط الفرص التي لها دليل وجود من مصدر حقيقي في المجمّع
+    // التحقق من المرشحين: مصادر، شركة مرجعية، منافسون، تقليدي/مبتكر، ثم تنويع
     const rejected = [];
-    const analyzed = [];
     const avoidKeys = new Set(avoid.map(a => a.toLowerCase()));
+    const admitted = [];
     for (const c of cands) {
       const name = cleanStr(c.name, 120);
       if (!name) continue;
       if (avoidKeys.has(name.toLowerCase())) { rejected.push({ name, reason: "ظهرت لك سابقاً" }); continue; }
-      const exist = resolveSources(c.existence_src, pool.items);
-      if (!exist.length) { rejected.push({ name, reason: "لا يوجد مصدر يثبت وجود هذا النموذج في السعودية" }); continue; }
-      analyzed.push({ ...c, name, existence: exist });
+      const mt = MODEL_TYPES[c.model_type] ? c.model_type : "service";
+      const cc = { ...c, name, model_type: mt };
+      const n = normalizeCandidate(cc, (ids) => resolveSources(ids, pool.items), pool.items);
+      const adm = admitCandidate(n, cc);
+      if (!adm.ok) { rejected.push({ name, reason: adm.reason }); continue; }
+      admitted.push({ c: cc, n, level: adm.level });
     }
-    // تنويع مبكر: أقصى مرشحين من النوع نفسه = 2
-    const typeCount = {}; const shortlist = [];
-    for (const c of analyzed) {
-      const t = MODEL_TYPES[c.model_type] ? c.model_type : "service";
-      typeCount[t] = (typeCount[t] || 0) + 1;
-      if (typeCount[t] > 2) { rejected.push({ name: c.name, reason: "نوع مكرر ضمن النتائج" }); continue; }
-      shortlist.push({ ...c, model_type: t });
-      if (shortlist.length >= L.candidates) break;
-    }
+    const dv = diversifyCandidates(admitted, L.candidates);
+    dv.rejected.forEach(x => rejected.push(x));
+    const shortlist = dv.picked.map(it => ({ ...it.c, existence: it.n.existence, norm: it.n, evidence_level: it.level }));
+    const originMix = {}; shortlist.forEach(c => { originMix[c.norm.origin] = (originMix[c.norm.origin] || 0) + 1; });
     if (!shortlist.length) {
       await refundRun(db, user.id, quota.tier); reserved = null;
-      return Response.json({ error: "لم نجد فرصاً موثقة بمصادر تناسب هذا المبلغ في هذه المحاولة. لم تُستهلك محاولتك، جرّب تعديل الميزانية أو القطاع.", code: "NO_VERIFIED", rejected, quota }, { status: 200 });
+      return Response.json({ error: "لم نجد فرصاً تجتاز التحقق من المصادر والتنوع لهذا المبلغ في هذه المحاولة. لم تُستهلك محاولتك، جرّب تعديل الميزانية أو القطاع.", code: "NO_VERIFIED", rejected, quota }, { status: 200 });
     }
 
     // ═══ 4) Cost Research ═══
@@ -314,7 +313,7 @@ export async function POST(req) {
     await Promise.all(shortlist.map(async (c, idx) => {
       try {
         if (remaining() < 12000) { rejected.push({ name: c.name, reason: "لم يتسع الوقت لدراستها" }); return; }
-        const ids = [...new Set([...(c.existence || []).map(s => s.i), ...(c.cost_ids || [])])].slice(0, 14);
+        const ids = [...new Set([...(c.existence || []).map(s => s.i), ...c.norm.evidence_all.map(s => s.i), ...(c.cost_ids || [])])].slice(0, 14);
         const subset = ids.map(i => pool.items.find(p => p.i === i)).filter(Boolean);
         const snippets = poolText(subset, 520);
         const priceLines = extractPriceLines(subset, { maxLines: 14 }).map(l => `[${l.i}] ${l.line}`).join("\n");
@@ -344,6 +343,9 @@ export async function POST(req) {
         const srcMap = new Map();
         const addSrc = (list, usedFor) => list.forEach(s => { if (!srcMap.has(s.url)) srcMap.set(s.url, { title: s.title, url: s.url, retrieved: s.retrieved, used_for: new Set() }); srcMap.get(s.url).used_for.add(usedFor); });
         addSrc(c.existence, "وجود النشاط في السعودية");
+        addSrc(c.norm.evidence_all, "دليل على الفكرة أو الحاجة");
+        if (c.norm.reference && c.norm.reference.verified) addSrc(c.norm.reference.sources, "تجربة مرجعية: " + c.norm.reference.company);
+        addSrc(c.norm.competition.sources, "منافسة");
         plan.budget.setup_items.forEach(x => addSrc(x.sources, "سعر: " + x.name));
         plan.budget.monthly_items.forEach(x => addSrc(x.sources, "تكلفة شهرية: " + x.name));
         addSrc(plan.operation.price_sources, "سعر البيع");
@@ -353,7 +355,11 @@ export async function POST(req) {
         const sources = [...srcMap.values()].map(s => ({ ...s, used_for: [...s.used_for].slice(0, 4) }));
 
         const bs = plan.financials.scenarios;
-        const riskLevel = plan.score_breakdown.find(b => b.key === "risk").points >= 7 && plan.financials.cashflow.conservative.survives ? "منخفض" : (plan.score_breakdown.find(b => b.key === "risk").points >= 4 ? "متوسط" : "عالي");
+        const nn = c.norm; const generic = isGeneric(c);
+        const rd = finalReadiness(nn, plan, c.evidence_level);
+        const scores = splitScores(plan, nn, { permits: permits.length, suppliers: suppliers.length, steps: steps.length, sizeSrc: resolveSources(m.market && m.market.size_src, pool.items).length > 0 });
+        const rank = rankScore(plan, nn, rd.cls, generic);
+        const riskLevel = scores.risk.level;
         const cities = arr(c.cities).map(x => cleanStr(x, 30)).filter(Boolean).slice(0, 4);
         results.push({
           id: "opp_" + Math.random().toString(36).slice(2, 9),
@@ -361,8 +367,12 @@ export async function POST(req) {
           summary: cleanStr(c.summary, 320), cities: cities.length ? cities : (city && useExtras ? [city] : ["أغلب مدن المملكة"]),
           staff: plan.operation.staff,
           capital: K, capital_used: plan.budget.used, usage_pct: Math.round(plan.budget.usage * 100), remaining: plan.budget.remaining,
-          fit_label: fitLabel(plan.budget.usage),
-          score: plan.score, score_breakdown: plan.score_breakdown,
+          fit_label: plan.budget.usage >= 0.75 ? "يستوعب المبلغ" : plan.budget.usage >= 0.45 ? "يستخدم جزءاً مع احتياطي وتوسع" : "بداية صغيرة وتوسع تدريجي",
+          score: plan.score, score_breakdown: plan.score_breakdown, rank,
+          origin: nn.origin, origin_label: ORIGINS[nn.origin], reference: nn.reference && nn.reference.verified ? { company: nn.reference.company, country: nn.reference.country, note: nn.reference.note } : (nn.reference ? { company: "", country: "", note: nn.reference.note, unverified: true } : null),
+          problem: nn.problem, customer: nn.customer, revenue_model: nn.revenue_model, revenue_kind: nn.revenue_kind, revenue_kind_label: REVENUE_LABEL[nn.revenue_kind], innovation: nn.innovation, adaptation: nn.adaptation,
+          competition: { status: nn.competition.status, label: nn.competition.label, examples: nn.competition.examples, note: nn.competition.note },
+          license: nn.license, readiness: rd, scores, generic, candidate_notes: nn.notes, evidence_level: c.evidence_level,
           revenue: { low: niceRound(bs.conservative.revenue), base: niceRound(bs.base.revenue), high: niceRound(bs.optimistic.revenue) },
           profit: { low: niceRound(bs.conservative.net_operating_profit), base: niceRound(bs.base.net_operating_profit), high: niceRound(bs.optimistic.net_operating_profit) },
           payback_months: plan.financials.payback_months,
@@ -395,7 +405,7 @@ export async function POST(req) {
     }));
 
     // ═══ 8) Opportunity Ranking ═══
-    const top = pickDiverse(results, L.results);
+    const top = pickFinal(results, L.results, Math.min(3, L.results));
     if (!top.length) {
       await refundRun(db, user.id, quota.tier); reserved = null;
       console.log("NONE_PASSED rejected=", JSON.stringify(rejected), "errors=", JSON.stringify(errors));
@@ -432,10 +442,12 @@ export async function POST(req) {
       d.gov = { balady: matchBalady([o.name, o.sector, d.definition && d.definition.sells].filter(Boolean).join(" ")), balady_meta: BALADY_META, refs: GOV_SOURCES };
     });
 
+    top.forEach(o => { o.why_recommended = whyRecommended(o); });
     const updatedAt = new Date().toISOString();
     const finalQuota = { ...quota, used: quota.used + 1, remaining: Math.max(0, quota.remaining - 1) };
     const notes = [];
-    if (top.some(o => o.usage_pct < 90)) notes.push("بعض الفرص الموثقة لا تستوعب كامل المبلغ، ولم نضف مصروفات وهمية لإكمال الميزانية. المتبقي موضّح في كل بطاقة.");
+    if (top.some(o => o.usage_pct < 60)) notes.push("بعض الفرص تبدأ بحجم أصغر من المبلغ ويمكن التوسع تدريجياً؛ لم نضف مصروفات وهمية لاستهلاك المبلغ كاملاً.");
+    notes.push("الجاهزية (مثبت/واعد/تجريبي) تُخفَّض آلياً إذا لم تدعمها المصادر، والمقاييس الخمسة منفصلة ولا تُجمع في درجة موثوقية واحدة.");
     notes.push("الأرباح المعروضة تشغيلية قبل راتب المالك والزكاة والضريبة، وهي تقدير وليست ضماناً.");
     notes.push("كل سعر مصنّف: «تم التحقق» حين وُجد الرقم نفسه في المصدر، «تقدير مبني على مصدر»، أو «يحتاج عرض سعر». اطلب عروض أسعار فعلية قبل أي التزام.");
 
@@ -444,6 +456,8 @@ export async function POST(req) {
       summary: { capital: K, candidates_found: cands.length, analyzed: shortlist.length, passed: results.length, shown: top.length, rejected: rejected.length, searches: searchesDone + costSearches, sources: pool.items.length, live_research: true, engines: ss, updated_at: updatedAt },
       opportunities: top, rejected: rejected.slice(0, 12), notes, fact_legend: FACT_CLASS, quota: finalQuota, limits: { analyzable: L.analyzable, tier: quota.tier }
     };
+
+    payload.audit = auditReport({ capital: K, at: updatedAt.slice(0, 16).replace('T', ' '), searches_ok: searchesDone + costSearches, searches_total: dq.length + (costSearches || 0), pool_size: pool.items.length, candidates: cands.length, studied: shortlist.length }, top, rejected);
 
     // حفظ تاريخ البحث (أفضل جهد: لا يمنع النتائج لو الجدول غير موجود)
     try {
