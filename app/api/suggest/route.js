@@ -24,7 +24,7 @@ export const maxDuration = 60;
 
 const LIMITS = {
   free:    { runs: 1, results: 3, candidates: 4, analyzable: false },
-  premium: { runs: 7, results: 7, candidates: 8, analyzable: true }
+  premium: { runs: 7, results: 7, candidates: 9, analyzable: true }
 };
 const MIN_CAPITAL = 10000;
 
@@ -111,7 +111,7 @@ function discoveryPrompt({ K, city, sector, operator, premises, targetNum, avoid
   return `رأس المال المتاح: ${nf(K)} ريال سعودي.
 ${band.text}
 ${city ? `المدينة: ${city}` : "المدينة: غير محددة (حدّد المدن الأنسب لكل فرصة)"}
-${sector ? `القطاع المفضّل: ${sector}` : ""}
+${sector ? `القطاع المفضّل: ${sector} — نوّع داخله: نماذج أعمال مختلفة (تصنيع/خدمة/B2B/تأجير/اشتراك…) وعملاء مختلفين، ولا تكرر الفكرة نفسها.` : ""}
 ${opHint} ${premHint}
 ${targetNum > 0 ? `الربح الشهري المطلوب: ${nf(targetNum)} ريال (لا تَعِد به إن لم تدعمه الأرقام).` : ""}
 ${avoid.length ? `ظهرت له سابقاً (لا تكررها ولا ما يشبهها): ${avoid.slice(0, 12).join("، ")}` : ""}
@@ -281,7 +281,7 @@ export async function POST(req) {
       if (!adm.ok) { rejected.push({ name, reason: adm.reason }); continue; }
       admitted.push({ c: cc, n, level: adm.level });
     }
-    const dv = diversifyCandidates(admitted, L.candidates);
+    const dv = diversifyCandidates(admitted, L.candidates, { relax: !!filterSector });
     dv.rejected.forEach(x => rejected.push(x));
     const shortlist = dv.picked.map(it => ({ ...it.c, existence: it.n.existence, norm: it.n, evidence_level: it.level }));
     const originMix = {}; shortlist.forEach(c => { originMix[c.norm.origin] = (originMix[c.norm.origin] || 0) + 1; });
@@ -292,25 +292,27 @@ export async function POST(req) {
 
     // ═══ 4) Cost Research ═══
     let costSearches = 0;
-    if (remaining() > 24000) {
+    const costResearch = async (list) => {
+      if (remaining() <= 20000) return;
       const jobs = [];
-      shortlist.forEach((c, ci) => {
-        arr(c.cost_queries).slice(0, 2).forEach(q => { const s = cleanStr(q, 160); if (s) jobs.push({ ci, q: s }); });
-        if (!arr(c.cost_queries).length) jobs.push({ ci, q: `سعر معدات ${c.name} السعودية ريال` });
+      list.forEach((c) => {
+        arr(c.cost_queries).slice(0, 2).forEach(q => { const t = cleanStr(q, 160); if (t) jobs.push({ c, q: t }); });
+        if (!arr(c.cost_queries).length) jobs.push({ c, q: `سعر معدات ${c.name} السعودية ريال` });
       });
-      const capJobs = jobs.slice(0, quota.tier === "premium" ? 12 : 8);
+      const capJobs = jobs.slice(0, quota.tier === "premium" ? 14 : 8);
       const res = await Promise.all(capJobs.map(j => searchOne(j.q, { engine: "any", ms: 9000 })));
       res.forEach((r, i) => {
         const ids = pool.add(r.results, capJobs[i].q);
-        shortlist[capJobs[i].ci].cost_ids = [...(shortlist[capJobs[i].ci].cost_ids || []), ...ids];
+        capJobs[i].c.cost_ids = [...(capJobs[i].c.cost_ids || []), ...ids];
         if (!r.failed) costSearches++;
       });
-    }
+    };
+    await costResearch(shortlist);
 
     // ═══ 5-7) Feasibility + Capital Matching + Validation (لكل فرصة بالتوازي) ═══
     const results = [];
     let modelFails = 0;
-    await Promise.all(shortlist.map(async (c, idx) => {
+    const study = async (c, idx) => {
       try {
         if (remaining() < 12000) { rejected.push({ name: c.name, reason: "لم يتسع الوقت لدراستها" }); return; }
         const ids = [...new Set([...(c.existence || []).map(s => s.i), ...c.norm.evidence_all.map(s => s.i), ...(c.cost_ids || [])])].slice(0, 14);
@@ -402,10 +404,20 @@ export async function POST(req) {
         if (isModel) modelFails++;
         rejected.push({ name: c.name, reason: isModel ? "خدمة الذكاء الاصطناعي مشغولة أو متوقفة مؤقتاً" : "تعذّر إكمال دراستها" });
       }
-    }));
+    };
+    await Promise.all(shortlist.map(study));
+    // جولة إنقاذ: إن لم تجتز 4 فرص نكمل بدراسة مرشحين مؤهلين لم يُدرسوا (بلا خفض لأي معيار تحقق)
+    const MIN_SHOW = quota.tier === "premium" ? 4 : 3;
+    let rescued = 0;
+    if (results.length < MIN_SHOW && remaining() > 24000 && dv.leftover.length) {
+      const extra = dv.leftover.slice(0, 4).map(it => ({ ...it.c, existence: it.n.existence, norm: it.n, evidence_level: it.level }));
+      await costResearch(extra);
+      if (remaining() > 14000) { await Promise.all(extra.map((c, k) => study(c, shortlist.length + k))); rescued = extra.length; }
+    }
 
+    { const done = new Set(results.map(r => r.name)); for (let i = rejected.length - 1; i >= 0; i--) if (done.has(rejected[i].name)) rejected.splice(i, 1); }
     // ═══ 8) Opportunity Ranking ═══
-    const top = pickFinal(results, L.results, Math.min(3, L.results));
+    const top = pickFinal(results, L.results, MIN_SHOW);
     if (!top.length) {
       await refundRun(db, user.id, quota.tier); reserved = null;
       console.log("NONE_PASSED rejected=", JSON.stringify(rejected), "errors=", JSON.stringify(errors));
@@ -454,7 +466,7 @@ export async function POST(req) {
     const payload = {
       capital: K, city: city || "", updated_at: updatedAt,
       summary: { capital: K, candidates_found: cands.length, analyzed: shortlist.length, passed: results.length, shown: top.length, rejected: rejected.length, searches: searchesDone + costSearches, sources: pool.items.length, live_research: true, engines: ss, updated_at: updatedAt },
-      opportunities: top, rejected: rejected.slice(0, 12), notes, fact_legend: FACT_CLASS, quota: finalQuota, limits: { analyzable: L.analyzable, tier: quota.tier }
+      opportunities: top, rejected: rejected.slice(0, 20), notes, fact_legend: FACT_CLASS, quota: finalQuota, limits: { analyzable: L.analyzable, tier: quota.tier }
     };
 
     payload.audit = auditReport({ capital: K, at: updatedAt.slice(0, 16).replace('T', ' '), searches_ok: searchesDone + costSearches, searches_total: dq.length + (costSearches || 0), pool_size: pool.items.length, candidates: cands.length, studied: shortlist.length }, top, rejected);
