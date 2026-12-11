@@ -156,22 +156,23 @@ export function admitCandidate(n, c) {
 }
 
 // تنويع ما قبل الدراسة: لا أكثر من مرشحين لكل (نوع نموذج)، ولا أكثر من 2 لكل طريقة إيراد، ومرشح تقليدي واحد، ومرشحان بلا دليل
-export function diversifyCandidates(list, max) {
-  const out = []; const rej = [];
+export function diversifyCandidates(list, max, opt = {}) {
+  const out = []; const rej = []; const leftover = [];
+  const TYPE_CAP = opt.relax ? 4 : 2, REV_CAP = opt.relax ? 5 : 3;
   const type = {}, rev = {}; let generic = 0, noEv = 0;
   const sorted = [...list].sort((a, b) => (b.level === "strong") - (a.level === "strong") || (b.n.origin !== "proven_local") - (a.n.origin !== "proven_local"));
   const originCount = {};
   for (const it of sorted) {
-    if (out.length >= max) break;
+    if (out.length >= max) { leftover.push(it); continue; }
     const t = it.c.model_type;
-    if ((type[t] || 0) >= 2) { rej.push({ name: it.c.name, reason: "نوع نموذج مكرر ضمن النتائج" }); continue; }
-    if ((rev[it.n.revenue_kind] || 0) >= 3) { rej.push({ name: it.c.name, reason: "آلية إيراد مكررة" }); continue; }
+    if ((type[t] || 0) >= TYPE_CAP) { rej.push({ name: it.c.name, reason: "نوع نموذج مكرر ضمن النتائج" }); leftover.push(it); continue; }
+    if ((rev[it.n.revenue_kind] || 0) >= REV_CAP) { rej.push({ name: it.c.name, reason: "آلية إيراد مكررة" }); leftover.push(it); continue; }
     if (isGeneric(it.c)) { if (generic >= 1) { rej.push({ name: it.c.name, reason: "نشاط تقليدي (يُسمح بواحد فقط)" }); continue; } generic++; }
     if (it.level === "none") { if (noEv >= 2) { rej.push({ name: it.c.name, reason: "فرضية بلا دليل مصدري (يُسمح باثنتين فقط)" }); continue; } noEv++; }
     type[t] = (type[t] || 0) + 1; rev[it.n.revenue_kind] = (rev[it.n.revenue_kind] || 0) + 1; originCount[it.n.origin] = (originCount[it.n.origin] || 0) + 1;
     out.push(it);
   }
-  return { picked: out, rejected: rej };
+  return { picked: out, rejected: rej, leftover };
 }
 
 // ───────── فئة الجاهزية: الموديل يقترح والكود يخفّض فقط ─────────
