@@ -4526,7 +4526,43 @@ function OppSrcLinks({sources}) {
 }
 function hostOf(u) { try { return new URL(u).hostname.replace(/^www\./,""); } catch(e) { return "المصدر"; } }
 
+const READY_COLOR = { proven: "#34C759", promising: "#007AFF", experimental: "#FF9500" };
+function ReadinessBadge({o, size="md"}) {
+  const r = o.readiness; if (!r) return null;
+  const c = READY_COLOR[r.cls] || $.L3;
+  return <div title={r.note} style={{background:"rgba(255,255,255,0.95)",color:c,border:`2px solid ${c}`,borderRadius:12,padding:size==="lg"?"8px 12px":"5px 9px",fontSize:size==="lg"?13:11.5,fontWeight:800,textAlign:"center",lineHeight:1.35,flexShrink:0,maxWidth:130}}>{r.label}</div>;
+}
+function MetricBars({scores}) {
+  if (!scores) return null;
+  const rows = [["capital_fit","ملاءمة رأس المال"],["source_quality","جودة المصادر"],["demand_evidence","قوة دليل الطلب"],["execution","جاهزية التنفيذ"]];
+  const col = (l) => l==="جيد"?$.green:l==="متوسط"?$.blue:l==="ضعيف"?$.orange:$.L4;
+  return (
+    <div>
+      {rows.map(([k,lab])=>{ const m=scores[k]; if(!m) return null; return (
+        <div key={k} style={{marginBottom:sp[3]}}>
+          <div style={{display:"flex",justifyContent:"space-between",fontSize:12.5,marginBottom:3}}><span style={{fontWeight:700,color:$.L1}}>{lab}</span><span style={{fontWeight:700,color:col(m.level)}}>{m.level}{m.value!=null?` (${m.value})`:""}</span></div>
+          <div style={{background:$.F3,borderRadius:99,height:5,overflow:"hidden"}}><div style={{width:`${m.value==null?0:m.value}%`,height:"100%",background:col(m.level),borderRadius:99}}/></div>
+          <div style={{fontSize:11.5,color:$.L3,marginTop:3,lineHeight:1.6}}>{m.note}</div>
+        </div>); })}
+      {scores.risk && <div style={{fontSize:12.5,color:$.L1}}><b>مستوى المخاطر: </b><span style={{color:sugRiskColor(scores.risk.level),fontWeight:800}}>{scores.risk.level}</span><div style={{fontSize:11.5,color:$.L3,marginTop:3,lineHeight:1.6}}>{scores.risk.note}</div></div>}
+    </div>
+  );
+}
+function WhyBox({o}) {
+  const w = o.why_recommended; if (!w) return null;
+  return (
+    <div style={{marginTop:sp[3],background:`${$.purple}0C`,border:`1px solid ${$.purple}25`,borderRadius:12,padding:sp[4],fontSize:12.5,color:$.L2,lineHeight:1.8}}>
+      <div style={{fontWeight:800,color:$.L1,marginBottom:4}}>لماذا رشحنا هذه الفرصة؟</div>
+      {(w.reasons||[]).map((x,i)=><div key={i}>• {x}</div>)}
+      <div style={{marginTop:6}}><b>ملاءمة رأس المال: </b>{w.capital}</div>
+      {w.advantage && <div style={{marginTop:4}}><b>الميزة: </b>{w.advantage}</div>}
+      <div style={{marginTop:4}}><b>فئة الجاهزية: </b>{w.readiness}</div>
+      {(w.risks||[]).length>0 && <div style={{marginTop:4}}><b>أهم المخاطر: </b>{w.risks.join(" · ")}</div>}
+    </div>
+  );
+}
 function OppCard({o, isFav, onToggleFav, onOpen, an}) {
+  const [showWhy,setShowWhy]=useState(false);
   const st = oppStyle(o.model_type);
   const fitColor = o.usage_pct >= 90 ? $.green : o.usage_pct >= 75 ? $.blue : $.orange;
   const riskColor = sugRiskColor(o.risk_level);
@@ -4540,7 +4576,7 @@ function OppCard({o, isFav, onToggleFav, onOpen, an}) {
             <div style={{fontSize:11.5,color:"rgba(255,255,255,0.8)",display:"flex",alignItems:"center",gap:4}}><MapPin size={11} color="rgba(255,255,255,0.85)"/>{(o.cities||[]).join("، ")}</div>
           </div>
         </div>
-        <OppScore score={o.score}/>
+        <ReadinessBadge o={o}/>
       </div>
       <div style={{padding:sp[5]}}>
         <div style={{display:"flex",alignItems:"flex-start",justifyContent:"space-between",gap:sp[3],marginBottom:sp[2]}}>
@@ -4551,6 +4587,7 @@ function OppCard({o, isFav, onToggleFav, onOpen, an}) {
         </div>
         <p style={{fontSize:13,color:$.L2,lineHeight:1.75,marginBottom:sp[3]}}>{o.summary}</p>
         <div style={{display:"flex",gap:sp[2],flexWrap:"wrap",marginBottom:sp[3]}}>
+          {o.origin_label && <Chip text={o.reference&&o.reference.company?`${o.origin_label}: ${o.reference.company}${o.reference.country?" — "+o.reference.country:""}`:o.origin_label} color={$.purple} bg={`${$.purple}15`}/>}
           <Chip text={o.sector||o.model_type_label} color={$.L3} bg={$.F4}/>
           <Chip text={`${o.fit_label} · ${o.usage_pct}%`} color={fitColor} bg={`${fitColor}15`}/>
           <Chip text={`مخاطرة ${o.risk_level}`} color={riskColor} bg={`${riskColor}15`}/>
@@ -4588,7 +4625,9 @@ function OppCard({o, isFav, onToggleFav, onOpen, an}) {
         {o.challenge && <div style={{marginBottom:sp[2],display:"flex",gap:6}}><AlertTriangle size={14} color={$.orange} style={{flexShrink:0,marginTop:3}}/><span style={{fontSize:13,color:$.L2,lineHeight:1.7}}>{o.challenge}</span></div>}
         {(o.warnings||[]).map((w,i)=><div key={i} style={{fontSize:12,color:$.orange,background:`${$.orange}0E`,borderRadius:10,padding:`${sp[2]}px ${sp[3]}px`,marginTop:sp[2],lineHeight:1.6}}>⚠ {w}</div>)}
 
-        <button onClick={onOpen} style={{width:"100%",marginTop:sp[4],background:"linear-gradient(145deg,#AF52DE,#7830B0)",color:"#fff",border:"none",borderRadius:12,padding:`${sp[3]}px`,fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}}>
+        <button onClick={()=>setShowWhy(v=>!v)} style={{width:"100%",marginTop:sp[4],background:`${$.purple}12`,color:$.purple,border:`1px solid ${$.purple}30`,borderRadius:12,padding:`${sp[3]}px`,fontSize:13.5,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>{showWhy?"إخفاء":"لماذا رشحت لي هذه الفرصة؟"}</button>
+        {showWhy && <WhyBox o={o}/>}
+        <button onClick={onOpen} style={{width:"100%",marginTop:sp[3],background:"linear-gradient(145deg,#AF52DE,#7830B0)",color:"#fff",border:"none",borderRadius:12,padding:`${sp[3]}px`,fontSize:14,fontWeight:700,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center",gap:6}}>
           <FileText size={15}/>الدراسة التفصيلية والمصادر
         </button>
 
@@ -4681,6 +4720,32 @@ function OppGov({gov}) {
   );
 }
 
+function OppIdea({o}) {
+  const comp = o.competition || {}; const lic = o.license || {};
+  const row = (k,v)=> v ? <div style={{marginBottom:6}}><b>{k}: </b>{v}</div> : null;
+  return (
+    <Card style={{padding:sp[4],marginBottom:sp[5]}}>
+      <div style={{fontSize:13.5,fontWeight:800,color:$.L1,marginBottom:sp[3]}}>أصل الفكرة والابتكار</div>
+      <div style={{fontSize:13,color:$.L2,lineHeight:1.8}}>
+        {row("الأصل", o.origin_label)}
+        {o.reference && o.reference.company && row("التجربة المرجعية", `${o.reference.company}${o.reference.country?" — "+o.reference.country:""}${o.reference.note?": "+o.reference.note:""} (ورد اسمها في مصدر مرفق)`)}
+        {o.reference && o.reference.unverified && <div style={{marginBottom:6,color:$.orange}}>ذكر النموذج شركة مرجعية لكن لم يؤكدها أي مصدر مرفق فحُذف اسمها.</div>}
+        {row("المشكلة", o.problem)}
+        {row("من يدفع", o.customer)}
+        {row("آلية الإيراد", `${o.revenue_kind_label||""}${o.revenue_model?" — "+o.revenue_model:""}`)}
+        {row("أين الابتكار", o.innovation)}
+        {row("التكييف للسعودية", o.adaptation)}
+        {row("المنافسة", comp.label)}
+        {comp.examples && comp.examples.length>0 && row("منافسون وردوا في المصادر", comp.examples.join("، "))}
+        {row("صعوبة الترخيص", lic.difficulty_label)}
+        {row("النشاط والجهة", [lic.activity,lic.authority].filter(Boolean).join(" — "))}
+        {lic.verified_reqs && lic.verified_reqs.length>0 && <div style={{marginBottom:6}}><b>اشتراطات وردت في مصدر:</b><OppList items={lic.verified_reqs}/></div>}
+        {lic.unverified_reqs && lic.unverified_reqs.length>0 && <div style={{marginBottom:6,color:$.orange}}><b>اشتراطات غير مؤكدة (تحقق منها قبل البدء):</b><OppList items={lic.unverified_reqs}/></div>}
+        <div style={{fontSize:11.5,color:$.L3}}>لا يعني ظهور ترخيص هنا أن النشاط مرخّص فعلاً؛ التحقق النهائي من الجهة المختصة.</div>
+      </div>
+    </Card>
+  );
+}
 function OppDetails({o}) {
   const d = o.details || {};
   const b = d.budget || {};
@@ -4697,12 +4762,20 @@ function OppDetails({o}) {
           <div style={{fontSize:11.5,fontWeight:700,color:"rgba(255,255,255,0.85)",marginBottom:4}}>{o.model_type_label} · {(o.cities||[]).join("، ")}</div>
           <div style={{fontSize:19,fontWeight:800,color:"#fff",lineHeight:1.4}}>{o.name}</div>
         </div>
-        <OppScore score={o.score} size={56}/>
+        <ReadinessBadge o={o} size="lg"/>
       </div>
 
       <Card style={{padding:sp[4],marginBottom:sp[5],background:$.F5,boxShadow:"none"}}>
-        <div style={{fontSize:12.5,fontWeight:800,color:$.L1,marginBottom:sp[3]}}>كيف حُسبت الدرجة ({o.score} من 100)</div>
-        <div style={{fontSize:11.5,color:$.L3,marginBottom:sp[3],lineHeight:1.6}}>الدرجة ترتيب داخلي للفرص وليست احتمال نجاح.</div>
+        <div style={{fontSize:12.5,fontWeight:800,color:$.L1,marginBottom:sp[3]}}>مقاييس منفصلة (لا توجد درجة واحدة)</div>
+        <MetricBars scores={o.scores}/>
+        {o.readiness && <div style={{fontSize:12,color:$.L2,marginTop:sp[3],lineHeight:1.7}}><b>{o.readiness.label}: </b>{o.readiness.note}{o.readiness.reasons&&o.readiness.reasons.length>0 && <div style={{color:$.orange}}>خُفّضت الفئة آلياً: {o.readiness.reasons.join("؛ ")}</div>}</div>}
+      </Card>
+
+      <OppIdea o={o}/>
+
+      <details style={{marginBottom:sp[5]}}><summary style={{cursor:"pointer",fontSize:12,color:$.L3}}>ترتيب داخلي للفرص (ليس موثوقية ولا احتمال نجاح)</summary>
+      <Card style={{padding:sp[4],marginTop:sp[2],background:$.F5,boxShadow:"none"}}>
+        <div style={{fontSize:12.5,fontWeight:800,color:$.L1,marginBottom:sp[3]}}>تفاصيل الدرجة الداخلية ({o.score} من 100)</div>
         {(o.score_breakdown||[]).map(r=>(
           <div key={r.key} style={{marginBottom:sp[3]}}>
             <div style={{display:"flex",justifyContent:"space-between",fontSize:12.5,marginBottom:3}}><span style={{fontWeight:700,color:$.L1}}>{r.label}</span><span style={{color:$.L2,fontWeight:700}}>{r.points} / {r.max}</span></div>
@@ -4710,7 +4783,7 @@ function OppDetails({o}) {
             <div style={{fontSize:11.5,color:$.L3,marginTop:3,lineHeight:1.6}}>{r.reason}</div>
           </div>
         ))}
-      </Card>
+      </Card></details>
 
       <OppSec n={1} title="تعريف المشروع">
         {d.definition && d.definition.sells && <div><b>ماذا سيبيع: </b>{d.definition.sells}</div>}
@@ -4864,6 +4937,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
   const [busy,setBusy]=useState(false);
   const [err,setErr]=useState(null);
   const [rejList,setRejList]=useState([]);
+  const [auditCopied,setAuditCopied]=useState(false);
   const [result,setResult]=useState(_sugCache ? _sugCache.result : null);
   const [view,setView]=useState(_sugOpenView || "new"); // "new" = اقتراحات جديدة، "fav" = المفضلة
   const [confirmKey,setConfirmKey]=useState(null);
@@ -5091,6 +5165,7 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
             {result && result.opportunities && (
               <>
                 <OppSummary s={result.summary} quota={quota}/>
+                {result.audit && <button onClick={()=>{ try { navigator.clipboard.writeText(result.audit); setAuditCopied(true); setTimeout(()=>setAuditCopied(false),2500); } catch(e) { window.prompt("انسخ التقرير", result.audit); } }} style={{width:"100%",marginBottom:sp[3],background:$.F5,color:$.L2,border:`1px dashed ${$.L4}`,borderRadius:12,padding:`${sp[3]}px`,fontSize:13,fontWeight:700,cursor:"pointer",fontFamily:"inherit"}}>{auditCopied?"تم النسخ ✓":"نسخ تقرير الفحص"}</button>}
                 <div style={{display:"grid",gridTemplateColumns:screen.isDesktop?"1fr 1fr":"1fr",gap:sp[3],alignItems:"start"}}>
                   {result.opportunities.map((o)=>(
                     <OppCard
