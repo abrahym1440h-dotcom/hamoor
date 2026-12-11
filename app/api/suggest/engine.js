@@ -11,7 +11,7 @@
 // ═══════════════════════════════════════════════════════════════════════
 
 export const RULES = {
-  MIN_USE: 0.90,          // أقل نسبة استغلال لرأس المال في الخطة
+  MIN_USE: 0.60,          // دون هذه النسبة يظهر تنبيه (لا نُجبر الخطة على استهلاك كامل المبلغ)
   MAX_USE: 1.0,
   RESERVE_PCT: 0.08,      // احتياطي الطوارئ (جزء من رأس المال نفسه)
   RUNWAY_MONTHS: 3,       // رأس مال عامل يغطي المصاريف الثابتة 3 أشهر
@@ -316,7 +316,7 @@ export function validatePlan(plan, K, ctx = {}) {
   if (plan.verification.sourced_share < RULES.MIN_SOURCED_SHARE) warnings.push("معظم الأسعار تحتاج عرض سعر فعلي (المدعوم بمصدر " + Math.round(plan.verification.sourced_share * 100) + "% فقط من الميزانية). تأكد منها قبل أي التزام.");
   if (plan.financials.cashflow.conservative.survives && plan.financials.cashflow.conservative.reserve_breached) warnings.push("في السيناريو المتحفظ يُستهلك جزء من احتياطي الطوارئ");
   if (!plan.financials.cashflow.conservative.survives) warnings.push("في السيناريو المتحفظ قد تنفد السيولة في بداية التشغيل: ابدأ بأقل نفقات ثابتة");
-  if (plan.budget.usage < RULES.MIN_USE) warnings.push(`الفرصة الموثقة تستوعب ${Math.round(plan.budget.usage * 100)}% فقط من رأس المال؛ لم نضف مصروفات لإكمال المبلغ`);
+  if (plan.budget.usage < RULES.MIN_USE) warnings.push(`الخطة الأساسية تستخدم ${Math.round(plan.budget.usage * 100)}% فقط من رأس المال؛ الباقي سيولة احتياطية أو توسّع تدريجي لاحق، ولم نضف مصروفات لاستهلاكه`);
   return { ok: problems.length === 0, problems, warnings };
 }
 
@@ -325,7 +325,7 @@ export function scorePlan(plan, ctx = {}) {
   const b = [];
   const usage = plan.budget.usage;
   // 1) ملاءمة رأس المال /25
-  let p1 = usage >= 0.9 ? 25 : usage >= 0.8 ? 20 : usage >= 0.65 ? 14 : usage >= 0.5 ? 8 : 4;
+  let p1 = usage >= 0.75 ? 25 : usage >= 0.6 ? 20 : usage >= 0.45 ? 14 : usage >= 0.3 ? 8 : 4;
   b.push({ key: "capital_fit", label: "ملاءمة رأس المال", points: p1, max: 25, reason: `تستخدم الخطة ${Math.round(usage * 100)}% من رأس المال` });
   // 2) الطلب وحجم السوق /20 (الأدلة المرتبطة بمصادر + تقييم الموديل)
   const ev = Math.min(3, ctx.evidenceCount || 0);
