@@ -4488,9 +4488,22 @@ function oppProfitText(p) {
 }
 const BASIS_STYLE = () => ({ verified:{c:$.green,t:"تم التحقق"}, sourced:{c:$.blue,t:"تقدير مبني على مصدر"}, needs_quote:{c:$.orange,t:"يحتاج عرض سعر"} });
 
-function BasisChip({basis}) {
+const FACT_COLOR = () => ({ official:$.green, listed:$.green, quote:$.green, estimate:$.blue, assumption:$.orange, forecast:"#AF52DE" });
+function BasisChip({basis, fact, label}) {
   const b = BASIS_STYLE()[basis] || BASIS_STYLE().needs_quote;
-  return <span style={{display:"inline-block",background:`${b.c}16`,color:b.c,borderRadius:99,padding:"2px 8px",fontSize:10.5,fontWeight:700,whiteSpace:"nowrap"}}>{b.t}</span>;
+  const c = fact && FACT_COLOR()[fact] ? FACT_COLOR()[fact] : b.c;
+  const t = label || b.t;
+  return <span style={{display:"inline-block",background:`${c}16`,color:c,borderRadius:99,padding:"2px 8px",fontSize:10.5,fontWeight:700,whiteSpace:"nowrap"}}>{t}</span>;
+}
+function PriceEvidence({ev}) {
+  if (!ev || !ev.summary || !ev.summary.n) return null;
+  const s = ev.summary;
+  return (
+    <div style={{marginTop:6,background:`${$.blue}0D`,borderRadius:10,padding:"6px 10px",fontSize:11.5,color:$.L2,lineHeight:1.7}}>
+      <b>أسعار وجدناها للمقارنة:</b> من {fmt(s.min)} إلى {fmt(s.max)} ﷼ (الوسيط {fmt(Math.round(s.median))}، {s.n} سعر من {s.sources} مصدر). لم نغيّر أرقام الخطة بناءً عليها.
+      <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:3}}>{(ev.observations||[]).slice(0,3).map((o,i)=><a key={i} href={o.url} target="_blank" rel="noopener noreferrer" title={o.excerpt} style={{fontSize:10.5,color:$.blue,textDecoration:"none",background:`${$.blue}10`,borderRadius:8,padding:"2px 8px"}}>{fmt(o.value)} ﷼ · {hostOf(o.url)}</a>)}</div>
+    </div>
+  );
 }
 function OppScore({score, size=46}) {
   const c = score >= 75 ? $.green : score >= 60 ? $.blue : $.orange;
@@ -4647,10 +4660,23 @@ function OppBudgetRow({it}) {
         </div>
         <div style={{textAlign:"left",flexShrink:0}}>
           <div style={{fontSize:14,fontWeight:800,color:$.L1}}>{fmt(it.amount)} ﷼</div>
-          <div style={{marginTop:3}}><BasisChip basis={it.basis}/></div>
+          <div style={{marginTop:3}}><BasisChip basis={it.basis} fact={it.fact_class} label={it.fact_label}/></div>
         </div>
       </div>
       <OppSrcLinks sources={it.sources}/>
+      <PriceEvidence ev={it.price_evidence}/>
+    </div>
+  );
+}
+
+function OppGov({gov}) {
+  if (!gov) return null;
+  const mt = gov.balady || [];
+  return (
+    <div style={{marginTop:sp[3],background:`${$.green}0A`,border:`1px solid ${$.green}25`,borderRadius:12,padding:`${sp[3]}px ${sp[3]}px`,fontSize:12.5,lineHeight:1.8,color:$.L2}}>
+      <div style={{fontWeight:800,color:$.L1,marginBottom:4}}>مراجع حكومية للتحقق</div>
+      {mt.length ? <div style={{marginBottom:6}}><b>أنشطة بلدي المطابقة في القائمة المنشورة:</b>{mt.map((m,i)=><div key={i}>• {m.code} — {m.name}</div>)}<div style={{fontSize:11.5,color:$.orange}}>التطابق بالاسم فقط. ظهور النشاط في الدليل لا يعني أن موقعك مؤهل للترخيص؛ راجع اشتراطاته في بلدي قبل أي التزام.</div></div> : <div style={{marginBottom:6,color:$.orange}}>لم نجد نشاطاً مطابقاً في قائمة أنشطة بلدي المنشورة (القائمة جزئية). ابحث عن النشاط مباشرة في بلدي.</div>}
+      {(gov.refs||[]).map((r,i)=><div key={i}>• <a href={r.url} target="_blank" rel="noopener noreferrer" style={{color:$.blue,textDecoration:"none",fontWeight:700}}>{r.name}</a> <span style={{fontSize:11,color:$.L3}}>({r.link==="catalog"?"قائمة منشورة نستخدمها":r.link==="api"?"واجهة API":"مرجع يدوي، لم يُسحب منه آلياً"})</span></div>)}
     </div>
   );
 }
@@ -4727,12 +4753,16 @@ function OppDetails({o}) {
               <Fragment key={key}><div style={{color:$.L3,padding:"6px 0",fontWeight:key==="net_operating_profit"?800:500}}>{l}</div>{SCN.map(([k])=><div key={k} style={{textAlign:"center",padding:"6px 0",fontWeight:key==="net_operating_profit"?800:600,color:key==="net_operating_profit"?(sc[k]&&sc[k][key]>=0?$.green:$.red):$.L1}}>{sc[k]?fmt(sc[k][key]):"-"}</div>)}</Fragment>
             ))}
             <div style={{color:$.L3,padding:"6px 0"}}>هامش الربح الصافي</div>{SCN.map(([k])=><div key={k} style={{textAlign:"center",padding:"6px 0",fontWeight:600}}>{sc[k]?Math.round(sc[k].net_margin*100)+"%":"-"}</div>)}
-            <div style={{color:$.L3,padding:"6px 0"}}>الاسترداد (شهر)</div>{SCN.map(([k])=><div key={k} style={{textAlign:"center",padding:"6px 0",fontWeight:600}}>{cf[k]&&cf[k].payback_months?cf[k].payback_months:"أكثر من 36"}</div>)}
+            <div style={{color:$.L3,padding:"6px 0"}}>الاسترداد (شهر)</div>{SCN.map(([k])=><div key={k} style={{textAlign:"center",padding:"6px 0",fontWeight:600}}>{cf[k]&&cf[k].payback_months?cf[k].payback_months:"أكثر من 60"}</div>)}
           </div>
         </div>
+        <div style={{marginTop:sp[2],fontSize:11.5,color:$.L3,lineHeight:1.7}}>
+          <div style={{marginBottom:2}}><BasisChip basis="sourced" fact="forecast" label="توقع مالي"/> الأرقام أعلاه نتيجة حساب، لا بيانات مؤكدة. افتراضات كل سيناريو:</div>
+          {SCN.map(([k,l])=>sc[k]&&sc[k].assumption?<div key={k}>• <b>{l}:</b> {sc[k].assumption}</div>:null)}
+        </div>
         <div style={{marginTop:sp[3]}}><b>نقطة التعادل: </b>{fin.breakeven_units?fmt(fin.breakeven_units):"-"} {d.unit&&d.unit.name} شهرياً (إيراد نحو {fin.breakeven_revenue?fmt(fin.breakeven_revenue):"-"} ﷼)</div>
-        {d.unit && <div><b>اقتصاديات الوحدة: </b>سعر البيع {fmt(d.unit.price)} ﷼ ({d.unit.price_basis_label}) وتكلفتها المتغيرة {fmt(d.unit.var_cost)} ﷼.</div>}
-        {d.unit && d.unit.demand_basis && <div><b>أساس الطلب المفترض: </b>{d.unit.demand_basis}</div>}
+        {d.unit && <div><b>اقتصاديات الوحدة: </b>سعر البيع {fmt(d.unit.price)} ﷼ <BasisChip basis={d.unit.price_basis||"needs_quote"} fact={d.unit.price_fact_class} label={d.unit.price_fact_label}/> وتكلفتها المتغيرة {fmt(d.unit.var_cost)} ﷼.</div>}
+        {d.unit && d.unit.demand_basis && <div><b>أساس الطلب المفترض: </b>{d.unit.demand_basis} <BasisChip basis="needs_quote" fact={d.unit.demand_fact_class} label={d.unit.demand_fact_label}/></div>}
         {chartData.length>0 && (
           <div style={{marginTop:sp[4]}}>
             <div style={{fontSize:12.5,fontWeight:800,color:$.L1,marginBottom:6}}>الرصيد النقدي المتوقع (24 شهراً)</div>
@@ -4772,6 +4802,7 @@ function OppDetails({o}) {
 
       <OppSec n={8} title="المتطلبات النظامية">
         {(d.permits||[]).length ? d.permits.map((p,i)=><div key={i} style={{marginBottom:sp[2]}}><b>{p.name}</b>{p.authority?` — ${p.authority}`:""}{p.note?<div style={{fontSize:12.5,color:$.L3}}>{p.note}</div>:null}{p.sources && p.sources.length ? <OppSrcLinks sources={p.sources}/> : <div style={{fontSize:11.5,color:$.orange}}>غير موثّق بمصدر، راجع الجهة قبل البدء</div>}</div>) : <OppEmpty>لم تظهر اشتراطات موثقة في البحث. تأكد من الترخيص المطلوب لهذا النشاط قبل أي التزام.</OppEmpty>}
+        <OppGov gov={d.gov}/>
         <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:sp[2]}}>
           {[["منصة بلدي","https://balady.gov.sa"],["منشآت","https://www.monshaat.gov.sa"],["وزارة التجارة","https://mc.gov.sa"]].map(([t,u])=><a key={u} href={u} target="_blank" rel="noopener noreferrer" style={{fontSize:11.5,color:$.blue,textDecoration:"none",background:`${$.blue}10`,borderRadius:8,padding:"3px 10px"}}>{t}</a>)}
         </div>
@@ -4793,6 +4824,11 @@ function OppDetails({o}) {
             <a href={s.url} target="_blank" rel="noopener noreferrer" style={{fontSize:13,fontWeight:700,color:$.blue,textDecoration:"none",lineHeight:1.5,display:"block"}}>{s.title}</a>
             <div style={{fontSize:11,color:$.L3,direction:"ltr",textAlign:"right",overflow:"hidden",textOverflow:"ellipsis",whiteSpace:"nowrap"}}>{s.url}</div>
             <div style={{fontSize:11.5,color:$.L3,marginTop:2}}>اطُّلع عليه: {s.retrieved} · استُخدم في: {(s.used_for||[]).join("، ")}</div>
+            {(s.kind_label||s.link_label) && <div style={{display:"flex",gap:6,flexWrap:"wrap",marginTop:4,alignItems:"center"}}>
+              {s.kind_label && <span style={{fontSize:10.5,fontWeight:700,color:$.L2,background:$.F3,borderRadius:99,padding:"2px 8px"}}>{s.kind} · {s.kind_label}</span>}
+              {s.reliability!=null && <span title={s.site_type||""} style={{fontSize:10.5,fontWeight:700,color:s.reliability>=70?$.green:s.reliability>=45?$.blue:$.orange,background:$.F3,borderRadius:99,padding:"2px 8px"}}>الموثوقية {s.reliability}/100</span>}
+              {s.link_label && <span style={{fontSize:10.5,fontWeight:700,color:s.link_status==="ok"?$.green:s.link_status==="broken"?$.red:$.orange,background:$.F3,borderRadius:99,padding:"2px 8px"}}>{s.link_label}</span>}
+            </div>}
           </div>
         ))}
       </OppSec>
