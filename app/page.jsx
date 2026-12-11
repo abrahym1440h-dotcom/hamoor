@@ -5178,6 +5178,8 @@ function SuggestionsScreen({isPremium, onNeedUpgrade, user, favorites, onToggleF
                     />
                   ))}
                 </div>
+                {result.opportunities.length<4 && <div style={{marginTop:sp[3],fontSize:12.5,color:$.orange,background:`${$.orange}0E`,borderRadius:12,padding:`${sp[3]}px ${sp[4]}px`,lineHeight:1.7}}>اجتازت {result.opportunities.length} فقط فحص الأرقام والمصادر من أصل ما دُرس. لم نضف فرصاً لم تجتز التحقق لإكمال العدد؛ جرّب توسيع القطاع أو تعديل المبلغ.</div>}
+                {(result.rejected||[]).length>0 && <details style={{marginTop:sp[3],color:$.L2,fontSize:12.5}}><summary style={{cursor:"pointer",fontWeight:700}}>فرص استُبعدت ولماذا ({result.rejected.length})</summary><ul style={{margin:`${sp[2]}px 0 0`,paddingInlineStart:18,lineHeight:1.7}}>{result.rejected.map((x,i)=><li key={i}><b>{x.name}</b>: {x.reason}</li>)}</ul></details>}
                 {Array.isArray(result.notes) && result.notes.length > 0 && (
                   <Card style={{padding:sp[4],marginTop:sp[4],background:$.F5}}>
                     {result.notes.map((n,i)=><div key={i} style={{fontSize:12.5,color:$.L2,lineHeight:1.8,marginBottom:i<result.notes.length-1?6:0}}>• {n}</div>)}
